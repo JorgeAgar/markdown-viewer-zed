@@ -57,6 +57,15 @@ fn needs_reload(loaded: Option<SystemTime>, now: Option<SystemTime>) -> bool {
     now.is_some() && now != loaded
 }
 
+/// The paths mdview can show, normalized: every entry point skips
+/// directories, so a folder never becomes an error tab.
+pub fn openable(paths: Vec<PathBuf>) -> impl Iterator<Item = PathBuf> {
+    paths
+        .into_iter()
+        .map(|p| normalize(&p))
+        .filter(|p| !p.is_dir())
+}
+
 pub fn normalize(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| {
         if p.is_absolute() {
@@ -112,12 +121,20 @@ struct ThumbDrag {
     pinned_end: Option<scroll::End>,
 }
 
-/// Source of `Tab::id`.
+/// Source of unique `Tab::id` and `Tab::doc_id` values.
 static NEXT_TAB_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_id() -> u64 {
+    NEXT_TAB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 
 struct Tab {
     /// Unique among tabs, so a scrollbar drag knows if its tab is still active.
     id: u64,
+    /// Fresh on every tab creation and document reload, scoping per-row GPUI
+    /// element state (e.g. animated `img` frame indices) so another tab or
+    /// replaced image never inherits an out-of-bounds frame index.
+    doc_id: u64,
     path: PathBuf,
     base_dir: Arc<Path>,
     title: SharedString,
@@ -144,7 +161,8 @@ impl Tab {
         let rows = Arc::new(Rows::from_document(&doc));
         let list = ListState::new(rows.len(), ListAlignment::Top, px(LIST_OVERDRAW));
         Self {
-            id: NEXT_TAB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            id: next_id(),
+            doc_id: next_id(),
             path,
             base_dir,
             title,
@@ -340,6 +358,7 @@ impl Tab {
         // A glide would move before the new rows are laid out (all 0 px).
         self.motion.stop();
         self.code_scroll.borrow_mut().clear();
+        self.doc_id = next_id();
         self.doc = Arc::new(doc);
         self.rows = rows;
         self.mtime = mtime;
@@ -385,6 +404,27 @@ fn resolve_open_directory(
         .flatten()
         .find(|dir| dir.is_dir())
         .map(Path::to_path_buf)
+}
+
+/// Shows the Open dialog starting in `directory`. Both the viewer and the
+/// app-level fallback (no window, or none focused) use the same options.
+pub fn prompt_open(
+    directory: Option<PathBuf>,
+    cx: &mut App,
+) -> impl std::future::Future<Output = Option<Vec<PathBuf>>> + use<> {
+    let rx = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: true,
+        prompt: Some("Open Markdown".into()),
+        directory,
+    });
+    async move { rx.await.ok()?.ok()? }
+}
+
+/// Where the Open dialog starts when no viewer can suggest a directory.
+pub fn default_open_directory() -> Option<PathBuf> {
+    resolve_open_directory(None, None, std::env::current_dir().ok().as_deref())
 }
 
 pub struct Viewer {
@@ -447,7 +487,7 @@ impl Viewer {
         }
     }
 
-    fn open_dialog_directory(&self) -> Option<PathBuf> {
+    pub fn open_dialog_directory(&self) -> Option<PathBuf> {
         resolve_open_directory(
             self.tabs.active().map(|t| t.path.as_path()),
             self.last_open_dir.as_deref(),
@@ -457,27 +497,28 @@ impl Viewer {
 
     fn add_loaded(&mut self, loaded: Vec<Loaded>) {
         for (path, res) in loaded {
-            self.record_dir(&path);
-            if !self.tabs.activate_first(|t| t.path == path) {
-                self.tabs.push(Tab::new(path, res));
-            }
+            self.show_path(path, |path| (path, res));
         }
     }
 
-    pub fn open_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let mut loaded = Vec::new();
-        for p in paths {
-            let p = normalize(&p);
-            if p.is_dir() {
-                continue;
-            }
-            if self.tabs.activate_first(|t| t.path == p) {
-                self.record_dir(&p);
-            } else {
-                loaded.push(load(p));
-            }
+    /// Switches to `path`'s tab if it's open, or else gives it a new tab with
+    /// what `load` returns. Startup and `open_paths` both go through here, so
+    /// the last path of a batch ends up active either way.
+    fn show_path(&mut self, path: PathBuf, load: impl FnOnce(PathBuf) -> Loaded) {
+        self.record_dir(&path);
+        if !self.tabs.activate_first(|t| t.path == path) {
+            let (path, res) = load(path);
+            self.tabs.push(Tab::new(path, res));
         }
-        self.add_loaded(loaded);
+    }
+
+    /// Opens `paths` in order, skipping directories: an open file switches
+    /// to its tab, a new one gets a tab. The last path ends up active, as at
+    /// startup, whether it was open already or not.
+    pub fn open_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        for p in openable(paths) {
+            self.show_path(p, load);
+        }
         cx.notify();
     }
 
@@ -940,12 +981,17 @@ impl Render for Viewer {
                 };
                 let doc = tab.doc.clone();
                 let rows = tab.rows.clone();
-                list(tab.list.clone(), move |ix, window, cx| {
-                    render::render_row(&doc, &rows[ix], ix, &rcx, window, cx)
-                })
-                .without_scroll_wheel()
-                .size_full()
-                .into_any_element()
+                div()
+                    .id(("tab-doc", tab.doc_id))
+                    .size_full()
+                    .child(
+                        list(tab.list.clone(), move |ix, window, cx| {
+                            render::render_row(&doc, &rows[ix], ix, &rcx, window, cx)
+                        })
+                        .without_scroll_wheel()
+                        .size_full(),
+                    )
+                    .into_any_element()
             }
             None => self.render_empty(&theme).into_any_element(),
         };
@@ -962,21 +1008,6 @@ impl Render for Viewer {
             .font_family(self.fonts.ui.clone())
             .text_size(px(render::BASE_SIZE))
             .line_height(gpui::relative(1.6))
-            .on_action(cx.listener(|this, _: &Open, _, cx| {
-                let rx = cx.prompt_for_paths(PathPromptOptions {
-                    files: true,
-                    directories: false,
-                    multiple: true,
-                    prompt: Some("Open Markdown".into()),
-                    directory: this.open_dialog_directory(),
-                });
-                cx.spawn(async move |this, cx| {
-                    if let Ok(Ok(Some(paths))) = rx.await {
-                        this.update(cx, |this, cx| this.open_paths(paths, cx)).ok();
-                    }
-                })
-                .detach();
-            }))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
                 if this.tabs.is_empty() {
                     window.remove_window();
