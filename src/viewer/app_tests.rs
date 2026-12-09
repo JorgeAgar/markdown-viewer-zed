@@ -3,11 +3,11 @@
 //! example document. Windows are drawn whenever they're dirty at the end of
 //! an update, so a panic while rendering fails the test.
 
-use std::time::Duration;
+use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use gpui::{
     AnyView, AppContext, AvailableSpace, Entity, TestAppContext, VisualContext, VisualTestContext,
-    point, size,
+    WeakEntity, point, size,
 };
 
 use super::*;
@@ -442,6 +442,99 @@ fn clicking_links_opens_tabs_and_scrolls() {
     assert_eq!(titles(&v, cx).len(), 2);
 }
 
+#[test]
+fn anchors_land_on_the_row_of_nested_and_repeated_headings() {
+    // Issues #20 and #21: headings inside lists, quotes and footnotes are
+    // targets, each lands on the row of the item or quote child that
+    // holds it, and repeats are reached by their numbered slugs.
+    let dir = TempDir::new("nested-anchors");
+    let base = normalize(&dir);
+    let filler = "Filler paragraph.\n\n".repeat(80);
+    let index = [
+        "# Index\n\n",                                                 // row 0
+        "## Setup\n\n",                                                // row 1
+        "- one\n- ## Setup\n- three\n- four\n- ## In List\n- six\n\n", // rows 2..=7
+        "> [!NOTE]\n> First\n>\n> Second\n>\n> ## In Quote\n\n",       // rows 8..=11
+        "Note[^n].\n\n",                                               // row 12
+        &filler,                                                       // rows 13..=92
+        "[^n]: ### In Footnote\n\n",                                   // row 93
+        &filler,
+    ]
+    .concat();
+    std::fs::write(base.join("index.md"), index).unwrap();
+    std::fs::write(base.join("other.md"), "[back](index.md#In-Quote)\n").unwrap();
+    let (v, cx) = open(vec![
+        load(base.join("index.md")),
+        load(base.join("other.md")),
+    ]);
+    let weak = v.downgrade();
+    let follow = |cx: &mut VisualTestContext, url: &str| {
+        cx.update(|window, cx| render::open_link(&weak, &base, url, window, cx));
+        cx.run_until_parked();
+        scroll_top(&v, cx)
+    };
+    // From another file: switches to the open tab and finds the heading
+    // the same way.
+    assert_eq!(follow(cx, "index.md#In-Quote"), (11, 0.));
+    assert_eq!(active(&v, cx).as_deref(), Some("index.md"));
+    assert_eq!(follow(cx, "#setup"), (1, 0.));
+    assert_eq!(follow(cx, "#setup-1"), (3, 0.));
+    assert_eq!(follow(cx, "#in-list"), (6, 0.));
+    assert_eq!(follow(cx, "#in-footnote"), (93, 0.));
+    assert_eq!(
+        follow(cx, "#setup-2"),
+        (93, 0.),
+        "unknown anchors don't move"
+    );
+    assert_eq!(follow(cx, "#"), (93, 0.), "a bare # doesn't move");
+    assert_eq!(follow(cx, "other.md"), (0, 0.));
+    assert_eq!(follow(cx, "index.md#in-list"), (6, 0.));
+}
+
+#[test]
+fn clicking_footnote_references_scrolls_to_their_definitions() {
+    // Issue #23: footnote references looked like links but did nothing.
+    // They jump to their definition, even one inside a list item, and
+    // never get confused with a heading of the same name.
+    let filler = "Filler paragraph.\n\n".repeat(80);
+    let src = [
+        "# Why\n\n",                                // row 0
+        "Refs[^why] and [^N] and [why](#why).\n\n", // row 1
+        &filler,                                    // rows 2..=81
+        "[^why]: Because.\n\n",                     // row 82
+        &filler,                                    // rows 83..=162
+        "- a\n- b\n- c\n\n  [^n]: In a list.\n\n",  // rows 163..=165
+        &filler,
+    ]
+    .concat();
+    let base = PathBuf::from("/x");
+    let (v, cx) = open(vec![(base.join("f.md"), parsed(&src))]);
+    let refs = cx.update(
+        |_, cx| match &v.read(cx).tabs.active().unwrap().doc.blocks[1] {
+            Block::Paragraph(p) => p.links.clone(),
+            other => panic!("expected a paragraph, got {other:?}"),
+        },
+    );
+    let weak = v.downgrade();
+    let follow = |cx: &mut VisualTestContext, link: &markdown::Link| {
+        cx.update(|window, cx| render::follow_link(&weak, &base, link, window, cx));
+        cx.run_until_parked();
+        scroll_top(&v, cx)
+    };
+    let [why, n, heading] = &refs[..] else {
+        panic!("expected three links, got {refs:?}")
+    };
+    assert_eq!(follow(cx, why), (82, 0.));
+    // The label's case doesn't matter, and the definition can be nested.
+    assert_eq!(follow(cx, n), (165, 0.));
+    // `#why` is the heading, not the footnote `[^why]`.
+    assert_eq!(follow(cx, heading), (0, 0.));
+    assert_eq!(follow(cx, why), (82, 0.));
+    // A label without a definition doesn't move.
+    let dangling = markdown::Link::Footnote("nope".into());
+    assert_eq!(follow(cx, &dangling), (82, 0.));
+}
+
 /// Markdown that stresses rendering: multibyte text around styled spans
 /// and links, links nested in lists/quotes/tables/footnotes (each needs its
 /// own ElementId), code, images, math and diagrams.
@@ -639,7 +732,10 @@ fn standalone_remote_image_is_requested_by_the_viewer() {
         Viewer::new(
             vec![(
                 PathBuf::from("/docs/image.md"),
-                parsed("![secure](https://example.com/a%20b.svg)\n\n![plain](http://example.com/a.svg)"),
+                parsed(
+                    "![secure](https://example.com/a%20b.svg)\n\n![plain](http://example.com/a.svg)\n\n\
+                     ![upper](HTTPS://example.com/upper.svg)",
+                ),
             )],
             fonts(),
             window,
@@ -651,7 +747,11 @@ fn standalone_remote_image_is_requested_by_the_viewer() {
     requests.sort();
     assert_eq!(
         requests,
-        ["http://example.com/a.svg", "https://example.com/a%20b.svg"]
+        [
+            "http://example.com/a.svg",
+            "https://example.com/a%20b.svg",
+            "https://example.com/upper.svg"
+        ]
     );
 }
 
@@ -688,8 +788,9 @@ fn reload_reads_local_images_again() {
     // included, so `Ctrl+R` kept showing a missing image's fallback after
     // the file was created, and the old pixels after it was replaced.
     let dir = TempDir::new("reload-image");
-    let doc = normalize(&dir.join("a.md"));
-    let image = doc.parent().unwrap().join("image.svg");
+    let base = normalize(&dir);
+    let doc = base.join("a.md");
+    let image = base.join("image.svg");
     std::fs::write(&doc, "# Images\n\n![local](image.svg)\n").unwrap();
     let (_v, cx) = open(vec![load(doc.clone())]);
     cx.run_until_parked();
@@ -738,8 +839,8 @@ fn live_reload_reads_only_changed_local_images_again() {
     // while the document is edited: live reload keeps the ones whose file
     // didn't change since the document was loaded.
     let dir = TempDir::new("live-image");
-    let doc = normalize(&dir.join("a.md"));
-    let base = doc.parent().unwrap();
+    let base = normalize(&dir);
+    let doc = base.join("a.md");
     let (same, changed, missing, removed, backdated) = (
         base.join("same.svg"),
         base.join("changed.svg"),
@@ -845,6 +946,209 @@ fn platform_open_events_reuse_and_recreate_the_viewer() {
         assert_eq!(cx.windows().len(), 1);
         assert!(handle.entity(cx).unwrap().read(cx).tabs.is_empty());
     });
+}
+
+/// Tab titles of the only window, which must hold a Viewer.
+fn only_window_titles(cx: &TestAppContext) -> Vec<String> {
+    cx.update(|cx| {
+        let windows = cx.windows();
+        assert_eq!(windows.len(), 1, "one viewer window");
+        let view = windows[0].downcast::<Viewer>().unwrap().entity(cx).unwrap();
+        let titles = view.read(cx).tabs.iter().map(|t| t.title.to_string());
+        titles.collect()
+    })
+}
+
+/// Issue #57: delivered paths skip directories whether the window is open or
+/// has to be recreated, and the app comes to the front either way.
+#[test]
+fn delivered_paths_skip_directories_and_activate_the_app() {
+    let dir = TempDir::new("deliver-dirs");
+    let a = dir.join("a.md");
+    let b = dir.join("b.md");
+    let sub = dir.join("sub");
+    std::fs::write(&a, "# A").unwrap();
+    std::fs::write(&b, "# B").unwrap();
+    std::fs::create_dir(&sub).unwrap();
+    let cx = TestAppContext::single();
+    let mut handle = cx.update(|cx| crate::open_viewer(Vec::new(), cx));
+    let close = |handle: gpui::WindowHandle<Viewer>, cx: &TestAppContext| {
+        cx.update(|cx| handle.update(cx, |_, w, _| w.remove_window()).unwrap());
+        assert!(cx.update(|cx| cx.windows().is_empty()));
+    };
+
+    cx.update(|cx| crate::deliver_paths(&mut handle, vec![sub.clone(), a.clone()], cx));
+    assert_eq!(
+        only_window_titles(&cx),
+        ["a.md"],
+        "reused window skips dirs"
+    );
+    assert_eq!(cx.activations(), [true], "reusing activates the app");
+
+    close(handle, &cx);
+    cx.update(|cx| crate::deliver_paths(&mut handle, vec![sub.clone()], cx));
+    assert!(
+        only_window_titles(&cx).is_empty(),
+        "only directories recreate an empty window, like a Dock reopen"
+    );
+    assert_eq!(
+        cx.activations(),
+        [true, true],
+        "recreating activates the app"
+    );
+
+    close(handle, &cx);
+    cx.update(|cx| crate::deliver_paths(&mut handle, vec![sub.clone(), b.clone()], cx));
+    assert_eq!(
+        only_window_titles(&cx),
+        ["b.md"],
+        "recreated window skips dirs"
+    );
+
+    // Dock reopen with the window open still brings the app forward.
+    cx.update(|cx| crate::deliver_paths(&mut handle, vec![], cx));
+    assert_eq!(only_window_titles(&cx), ["b.md"]);
+    assert_eq!(cx.activations(), [true, true, true, true]);
+}
+
+/// Issue #57: with every window closed (macOS keeps running), File → Open…
+/// still prompts, and its files reach the tracked window, so a later IPC or
+/// Finder delivery reuses that window instead of opening a second one.
+#[test]
+fn open_without_a_window_prompts_and_feeds_the_tracked_window() {
+    let dir = TempDir::new("open-no-window");
+    let [a, b, c] = ["a.md", "b.md", "c.md"].map(|n| {
+        let p = dir.join(n);
+        std::fs::write(&p, format!("# {n}")).unwrap();
+        normalize(&p)
+    });
+    let mut cx = TestAppContext::single();
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    cx.update(|cx| {
+        let handle = crate::open_viewer(Vec::new(), cx);
+        crate::serve_paths(handle, tx.clone(), rx, cx);
+        handle.update(cx, |_, w, _| w.remove_window()).unwrap();
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|cx| cx.windows().is_empty()));
+
+    // What the menu bar does: dispatch to the key window, or else the app.
+    cx.update(|cx| cx.dispatch_action(&Open));
+    cx.run_until_parked();
+    assert_eq!(cx.pending_paths_prompts(), 1);
+    // A Finder open while the dialog is up recreates the window...
+    tx.unbounded_send(vec![b.clone()]).unwrap();
+    cx.run_until_parked();
+    assert_eq!(only_window_titles(&cx), ["b.md"]);
+    // ...and the dialog's files then go into that same window.
+    cx.simulate_paths_selection(|options| {
+        assert!(options.files && !options.directories && options.multiple);
+        assert_eq!(
+            options.prompt.as_ref().map(|p| p.as_ref()),
+            Some("Open Markdown")
+        );
+        assert_eq!(
+            options.directory,
+            std::env::current_dir().ok(),
+            "starts in cwd"
+        );
+        Some(vec![a.clone()])
+    });
+    cx.run_until_parked();
+    assert_eq!(only_window_titles(&cx), ["b.md", "a.md"]);
+    assert_eq!(cx.activations(), [true, true]);
+
+    // Now with the viewer open, Open still opens a single dialog starting in
+    // the active tab's directory, and delivers through the same channel.
+    cx.update(|cx| cx.dispatch_action(&Open));
+    cx.run_until_parked();
+    assert_eq!(cx.pending_paths_prompts(), 1, "exactly one dialog");
+    cx.simulate_paths_selection(|options| {
+        assert_eq!(options.directory.as_deref(), a.parent());
+        Some(vec![c.clone()])
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.pending_paths_prompts(), 0);
+    assert_eq!(only_window_titles(&cx), ["b.md", "a.md", "c.md"]);
+    assert_eq!(cx.activations(), [true, true, true]);
+
+    // Cancelling the dialog changes nothing.
+    cx.update(|cx| cx.dispatch_action(&Open));
+    cx.run_until_parked();
+    cx.simulate_paths_selection(|_| None);
+    cx.run_until_parked();
+    assert_eq!(only_window_titles(&cx), ["b.md", "a.md", "c.md"]);
+
+    // Closing the window while a dialog opened from it is still up still
+    // recreates the window with the chosen file instead of dropping it.
+    cx.update(|cx| cx.dispatch_action(&Open));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        cx.windows()[0]
+            .update(cx, |_, w, _| w.remove_window())
+            .unwrap();
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|cx| cx.windows().is_empty()));
+    cx.simulate_paths_selection(|_| Some(vec![a.clone()]));
+    cx.run_until_parked();
+    assert_eq!(only_window_titles(&cx), ["a.md"]);
+}
+
+#[test]
+fn open_with_empty_or_folder_only_selection_does_not_open_window() {
+    let dir = TempDir::new("open-empty-selection");
+    let mut cx = TestAppContext::single();
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    cx.update(|cx| {
+        let handle = crate::open_viewer(Vec::new(), cx);
+        crate::serve_paths(handle, tx, rx, cx);
+        handle.update(cx, |_, w, _| w.remove_window()).unwrap();
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|cx| cx.windows().is_empty()));
+
+    for bad in [Vec::new(), vec![dir.to_path_buf()]] {
+        cx.update(|cx| cx.dispatch_action(&Open));
+        cx.run_until_parked();
+        assert_eq!(cx.pending_paths_prompts(), 1);
+        cx.simulate_paths_selection(move |_| Some(bad.clone()));
+        cx.run_until_parked();
+        assert!(
+            cx.update(|cx| cx.windows().is_empty()),
+            "empty/folder-only picker result must not open a window"
+        );
+    }
+}
+
+/// Issue #57: a window that isn't key (minimized, or behind another app's)
+/// gets `Open` from the app-level handler, which reuses it.
+#[test]
+fn open_without_a_key_window_reuses_the_open_one() {
+    let dir = TempDir::new("open-unfocused");
+    let a = normalize(&dir.join("a.md"));
+    std::fs::write(&a, "# A").unwrap();
+    let mut cx = TestAppContext::single();
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    cx.update(|cx| {
+        let handle = crate::open_viewer(Vec::new(), cx);
+        crate::serve_paths(handle, tx, rx, cx);
+        assert!(cx.active_window().is_none(), "no key window");
+        cx.dispatch_action(&Open);
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.pending_paths_prompts(), 1);
+    cx.simulate_paths_selection(|options| {
+        assert_eq!(
+            options.directory,
+            std::env::current_dir().ok(),
+            "starts in cwd"
+        );
+        Some(vec![a.clone()])
+    });
+    cx.run_until_parked();
+    assert_eq!(only_window_titles(&cx), ["a.md"]);
+    assert_eq!(cx.activations(), [true]);
 }
 
 #[test]
@@ -990,8 +1294,8 @@ fn anchors_account_for_split_tables_lists_code_and_quotes() {
     // the viewport; here we assert the tab's row mapping directly too).
     let mapped = cx.update(|_, cx| {
         let tab = v.read(cx).tabs.active().unwrap();
-        let block_ix = links::heading_index(&tab.doc.blocks, "target-heading").unwrap();
-        tab.rows.row_for_block(block_ix)
+        let place = links::heading_place(&tab.doc.blocks, "target-heading").unwrap();
+        tab.rows.row_for_place(place)
     });
     assert_eq!(mapped, Some(15));
 }
@@ -1466,7 +1770,7 @@ fn row_and_viewport(
     v: &Entity<Viewer>,
     cx: &mut VisualTestContext,
     ix: usize,
-) -> (gpui::Bounds<Pixels>, gpui::Bounds<Pixels>) {
+) -> (gpui::Bounds<gpui::Pixels>, gpui::Bounds<gpui::Pixels>) {
     cx.update(|_, cx| {
         let list = v.read(cx).active_list().unwrap();
         (list.bounds_for_item(ix).unwrap(), list.viewport_bounds())
@@ -1700,15 +2004,20 @@ fn vertical_wheel_over_code_scrolls_the_page_not_the_code() {
     assert_eq!(scroll_top(&v, cx), (0, 120.));
 }
 
-/// A document of 200 headed paragraphs, tall enough to scroll a long way.
-fn tall_doc() -> (Entity<Viewer>, &'static mut VisualTestContext) {
+/// 200 headed paragraphs, tall enough to scroll a long way.
+fn tall_md() -> String {
     let mut md = String::new();
     for i in 0..200 {
         md.push_str(&format!(
             "## Heading {i}\n\nParagraph {i} with some text.\n\n"
         ));
     }
-    let (v, cx) = open(vec![(PathBuf::from("/x/tall.md"), parsed(&md))]);
+    md
+}
+
+/// A window showing `tall_md`.
+fn tall_doc() -> (Entity<Viewer>, &'static mut VisualTestContext) {
+    let (v, cx) = open(vec![(PathBuf::from("/x/tall.md"), parsed(&tall_md()))]);
     cx.run_until_parked();
     (v, cx)
 }
@@ -2013,12 +2322,11 @@ fn at(t0: Instant, ms: u64) -> Instant {
 #[test]
 fn motion_stops_at_the_top_and_bottom() {
     let (v, cx) = tall_doc();
-    let vh = viewport_height(cx);
     let t0 = Instant::now();
     // Upward at the top: done.
     let going = with_tab(&v, cx, |tab| {
         tab.motion.wheel(-100., t0);
-        tab.advance_motion(at(t0, 16), vh)
+        tab.advance_motion(at(t0, 16))
     });
     assert!(!going);
     assert!(!motion_active(&v, cx));
@@ -2029,13 +2337,13 @@ fn motion_stops_at_the_top_and_bottom() {
     let bottom = scroll_top(&v, cx);
     let going = with_tab(&v, cx, |tab| {
         tab.motion.wheel(100., t0);
-        tab.advance_motion(at(t0, 16), vh)
+        tab.advance_motion(at(t0, 16))
     });
     assert!(!going);
     assert_eq!(scroll_top(&v, cx), bottom);
     let going = with_tab(&v, cx, |tab| {
         tab.motion.wheel(-100., t0);
-        tab.advance_motion(at(t0, 16), vh)
+        tab.advance_motion(at(t0, 16))
     });
     assert!(going);
     // 50 px short of the bottom: downward goes on.
@@ -2043,7 +2351,7 @@ fn motion_stops_at_the_top_and_bottom() {
     with_tab(&v, cx, |tab| tab.motion.stop());
     let going = with_tab(&v, cx, |tab| {
         tab.motion.wheel(10., t0);
-        tab.advance_motion(at(t0, 16), vh)
+        tab.advance_motion(at(t0, 16))
     });
     assert!(going);
 }
@@ -2051,7 +2359,6 @@ fn motion_stops_at_the_top_and_bottom() {
 #[test]
 fn motion_moves_at_most_a_measured_step_per_frame() {
     let (v, cx) = tall_doc();
-    let vh = viewport_height(cx);
     let t0 = Instant::now();
     for dir in [1., -1.] {
         with_tab(&v, cx, |tab| tab.scroll_to_estimate(8000., 60.));
@@ -2061,7 +2368,7 @@ fn motion_moves_at_most_a_measured_step_per_frame() {
             tab.motion.wheel(2000. * dir, t0);
             // The glide is over, but only MEASURED_STEP goes: the rest waits
             // for the next frame to measure the rows it will cross.
-            tab.advance_motion(at(t0, 200), vh)
+            tab.advance_motion(at(t0, 200))
         });
         assert!(going);
         let moved = scrolled_px(&v, cx) - before;
@@ -2073,7 +2380,6 @@ fn motion_moves_at_most_a_measured_step_per_frame() {
 #[test]
 fn motion_waits_for_heights_after_a_reset() {
     let (v, cx) = tall_doc();
-    let vh = viewport_height(cx);
     let t0 = Instant::now();
     with_tab(&v, cx, |tab| tab.scroll_to_estimate(3000., 60.));
     redraw(&v, cx);
@@ -2085,7 +2391,7 @@ fn motion_waits_for_heights_after_a_reset() {
             offset_in_item: px(before.1),
         });
         tab.motion.wheel(-300., t0);
-        tab.advance_motion(at(t0, 200), vh)
+        tab.advance_motion(at(t0, 200))
     });
     assert!(going, "kept for after the layout");
     assert_eq!(scroll_top(&v, cx), before);
@@ -2126,17 +2432,13 @@ fn touchpad_scrolls_within_measured_rows() {
 }
 
 #[test]
-fn a_sideways_swipe_keeps_a_split_page_up() {
+fn a_sideways_swipe_keeps_a_key_scroll_rest() {
     let (v, cx) = tall_doc();
-    let rest = Some(PageUpRest {
-        px: 500.,
-        laid_out: true,
-    });
     // Handled with no frame in between, which would take the next step.
     let wheel = |v: &Entity<Viewer>, cx: &mut VisualTestContext, delta, touch_phase| {
         cx.update(|_, cx| {
             v.update(cx, |v, cx| {
-                v.tabs.active_mut().unwrap().page_up_rest = rest;
+                v.tabs.active_mut().unwrap().scroll_rest = -500.;
                 v.wheel(
                     &ScrollWheelEvent {
                         position: point(px(300.), px(300.)),
@@ -2146,27 +2448,27 @@ fn a_sideways_swipe_keeps_a_split_page_up() {
                     },
                     cx,
                 );
-                v.tabs.active().unwrap().page_up_rest
+                v.tabs.active().unwrap().scroll_rest
             })
         })
     };
     // Sideways over a code block, the start or a slow end of a touch.
     assert_eq!(
         wheel(&v, cx, point(px(-40.), px(0.)), TouchPhase::Moved),
-        rest
+        -500.
     );
     assert_eq!(
         wheel(&v, cx, point(px(0.), px(0.)), TouchPhase::Started),
-        rest
+        -500.
     );
     assert_eq!(
         wheel(&v, cx, point(px(0.), px(0.)), TouchPhase::Ended),
-        rest
+        -500.
     );
     // A vertical one drops it.
     assert_eq!(
         wheel(&v, cx, point(px(0.), px(-10.)), TouchPhase::Moved),
-        None
+        0.
     );
 }
 
@@ -2239,14 +2541,13 @@ fn wheel_now(v: &Entity<Viewer>, cx: &mut VisualTestContext, lines: f32) {
 #[test]
 fn a_step_back_from_an_edge_is_not_absorbed() {
     let (v, cx) = tall_doc();
-    let vh = viewport_height(cx);
     with_tab(&v, cx, |tab| tab.scroll_measured(15.));
     redraw(&v, cx);
     // One line (20 px) up aims 5 px past the top; one frame later the glide
     // is still on its way...
     wheel_now(&v, cx, 1.);
     let going = with_tab(&v, cx, |tab| {
-        tab.advance_motion(Instant::now() + Duration::from_millis(16), vh)
+        tab.advance_motion(Instant::now() + Duration::from_millis(16))
     });
     assert!(going);
     let mid = scrolled_px(&v, cx);
@@ -2320,4 +2621,817 @@ fn scroll_to_reveal_item_on_exact_row_boundary_keeps_target_visible() {
         "item 2 clipped: {b2:?} vs {:?}",
         state.viewport_bounds()
     );
+}
+
+#[test]
+fn a_step_back_is_not_absorbed_by_a_carried_rest() {
+    let (v, cx) = tall_doc();
+    for _ in 0..3 {
+        with_tab(&v, cx, |tab| tab.scroll_measured(400.));
+        redraw(&v, cx);
+    }
+    assert!((scrolled_px(&v, cx) - 1200.).abs() < 0.01);
+    // 100 lines up: the glide is over by the next frame, which only moves
+    // a measured step and carries the rest.
+    let t0 = Instant::now();
+    let going = with_tab(&v, cx, |tab| {
+        tab.motion.wheel(-2000., t0);
+        tab.advance_motion(at(t0, 200))
+    });
+    assert!(going);
+    assert!((scrolled_px(&v, cx) - (1200. - MEASURED_STEP)).abs() < 0.01);
+    // Three lines down before the next frame: the carry past the top is
+    // dropped first, so this ends three lines below the top.
+    wheel_now(&v, cx, -3.);
+    settle(&v, cx);
+    assert!(
+        (scrolled_px(&v, cx) - 60.).abs() < 0.01,
+        "{}",
+        scrolled_px(&v, cx)
+    );
+}
+
+/// A touchpad delta handled with no frame drawn first.
+fn touch_now(v: &Entity<Viewer>, cx: &mut VisualTestContext, dy: f32) {
+    cx.update(|_, cx| {
+        v.update(cx, |v, cx| {
+            v.wheel(
+                &ScrollWheelEvent {
+                    position: point(px(300.), px(300.)),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+                    touch_phase: TouchPhase::Moved,
+                    ..Default::default()
+                },
+                cx,
+            )
+        })
+    });
+}
+
+/// Pixels between two scroll positions, through measured rows only: the
+/// rows in between must all be measured, or a scroll skipped some.
+fn measured_distance(
+    v: &Entity<Viewer>,
+    cx: &mut VisualTestContext,
+    from: (usize, f32),
+    to: (usize, f32),
+) -> f32 {
+    with_tab(v, cx, |tab| {
+        let (a, b) = if from <= to { (from, to) } else { (to, from) };
+        let (lo, hi) = (measured(&tab.list, a.0), measured(&tab.list, b.0));
+        assert_eq!(
+            hi.measured - lo.measured,
+            b.0 - a.0,
+            "unmeasured rows between {a:?} and {b:?}"
+        );
+        let d = hi.height + b.1 - lo.height - a.1;
+        if from <= to { d } else { -d }
+    })
+}
+
+#[test]
+fn touchpad_does_not_cross_the_unmeasured_rows_left_by_bottom() {
+    let (v, cx) = tall_doc();
+    // Rows 0..~30 are measured; Bottom measures the last ~30 and leaves a
+    // gap of 0 px rows in between.
+    cx.dispatch_action(Bottom);
+    redraw(&v, cx);
+    let bottom = scroll_top(&v, cx);
+    assert!(bottom.0 > 370, "{bottom:?}");
+    // One big swipe up: it stops at the gap instead of jumping over it to
+    // the rows measured at the top.
+    touch_now(&v, cx, 3000.);
+    let up = scroll_top(&v, cx);
+    assert!(
+        up.0 > 330 && up < bottom,
+        "jumped from {bottom:?} to {up:?}"
+    );
+    assert!(measured_distance(&v, cx, bottom, up) < -LIST_OVERDRAW + 40.);
+    // Going on, frame by frame, it moves through every row.
+    redraw(&v, cx);
+    touch_now(&v, cx, 3000.);
+    let more = scroll_top(&v, cx);
+    assert!(more < up);
+    assert!(measured_distance(&v, cx, up, more) < 0.);
+    // The same down from the top, toward the rows Bottom measured.
+    cx.dispatch_action(Top);
+    redraw(&v, cx);
+    touch_now(&v, cx, -3000.);
+    let down = scroll_top(&v, cx);
+    assert!(down.0 > 0 && down.0 < 60, "jumped to {down:?}");
+    measured_distance(&v, cx, (0, 0.), down);
+}
+
+fn touch_event(dy: f32) -> ScrollWheelEvent {
+    ScrollWheelEvent {
+        position: point(px(300.), px(300.)),
+        delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+        touch_phase: TouchPhase::Moved,
+        ..Default::default()
+    }
+}
+
+/// Runs `f` on the Viewer and returns the scroll top after it, with no
+/// frame drawn in between (an event can come before the next frame).
+fn in_one_update(
+    v: &Entity<Viewer>,
+    cx: &mut VisualTestContext,
+    f: impl FnOnce(&mut Viewer, &mut Context<Viewer>),
+) -> (usize, f32) {
+    cx.update(|_, cx| {
+        v.update(cx, |v, cx| {
+            f(v, cx);
+            let top = v.active_list().unwrap().logical_scroll_top();
+            (top.item_ix, f32::from(top.offset_in_item))
+        })
+    })
+}
+
+#[test]
+fn touchpad_waits_for_the_rows_after_a_jump() {
+    let (v, cx) = tall_doc();
+    // Rows 0..~30 are measured, but not the ones around the anchor yet.
+    let top = in_one_update(&v, cx, |v, cx| {
+        v.scroll_to_anchor(None, "heading-150", cx);
+        v.wheel(&touch_event(100.), cx);
+        v.wheel(&touch_event(-100.), cx);
+    });
+    assert_eq!(top, (300, 0.), "scrolled before the layout");
+    // Once laid out, it scrolls from there.
+    with_tab(&v, cx, |tab| assert!(!tab.unmeasured()));
+    let anchor = scroll_top(&v, cx);
+    assert_eq!(anchor, (300, 0.));
+    touch_now(&v, cx, 100.);
+    let up = scroll_top(&v, cx);
+    assert!(
+        (measured_distance(&v, cx, anchor, up) + 100.).abs() < 0.01,
+        "{up:?}"
+    );
+    // The same after a scrollbar jump.
+    let mut jumped = (0, 0.);
+    let top = in_one_update(&v, cx, |v, cx| {
+        let tab = v.tabs.active_mut().unwrap();
+        tab.scroll_to_estimate(12_000., 60.);
+        let t = tab.list.logical_scroll_top();
+        jumped = (t.item_ix, f32::from(t.offset_in_item));
+        v.wheel(&touch_event(100.), cx);
+        v.wheel(&touch_event(-100.), cx);
+    });
+    assert!(jumped.0 > 100, "{jumped:?}");
+    assert_eq!(top, jumped);
+}
+
+#[test]
+fn motion_waits_for_the_rows_after_a_jump() {
+    let (v, cx) = tall_doc();
+    let t0 = Instant::now();
+    let top = in_one_update(&v, cx, |v, cx| {
+        v.scroll_to_anchor(None, "heading-150", cx);
+        let tab = v.tabs.active_mut().unwrap();
+        tab.motion.wheel(-2000., t0);
+        assert!(tab.advance_motion(at(t0, 200)), "kept for the layout");
+    });
+    assert_eq!(top, (300, 0.));
+    // Laid out: it goes on from the anchor, through measured rows.
+    let anchor = scroll_top(&v, cx);
+    assert_eq!(anchor, (300, 0.));
+    with_tab(&v, cx, |tab| tab.motion.stop());
+    let going = with_tab(&v, cx, |tab| {
+        tab.motion.wheel(-2000., t0);
+        tab.advance_motion(at(t0, 200))
+    });
+    assert!(going);
+    let up = scroll_top(&v, cx);
+    assert!(
+        (measured_distance(&v, cx, anchor, up) + MEASURED_STEP).abs() < 0.01,
+        "{up:?}"
+    );
+}
+
+#[test]
+fn a_wheel_glide_after_bottom_moves_through_every_row() {
+    let (v, cx) = tall_doc();
+    cx.dispatch_action(Bottom);
+    redraw(&v, cx);
+    let bottom = scroll_top(&v, cx);
+    // 150 lines up: 3000 px, over several frames.
+    wheel_lines(cx, 150.);
+    settle(&v, cx);
+    let up = scroll_top(&v, cx);
+    let d = measured_distance(&v, cx, bottom, up);
+    assert!((d + 3000.).abs() < 0.5, "{d}");
+}
+
+/// The PageUp/PageDown distance in this window.
+fn page(v: &Entity<Viewer>, cx: &mut VisualTestContext) -> f32 {
+    cx.update(|window, cx| v.read(cx).page(window))
+}
+
+#[test]
+fn key_scrolls_wait_for_the_rows_after_a_reload() {
+    let (v, cx) = tall_doc();
+    let page = page(&v, cx);
+    v.update(cx, |v, cx| v.scroll_to_anchor(None, "heading-100", cx));
+    redraw(&v, cx);
+    let anchor = scroll_top(&v, cx);
+    assert_eq!(anchor, (200, 0.));
+    // A reload forgets every height; Down before the next frame used to
+    // jump to the end of the document, PageUp to its top.
+    for dy in [60., -60., page, -page] {
+        let top = in_one_update(&v, cx, |v, cx| {
+            v.tabs.active_mut().unwrap().replace(parsed(&tall_md()));
+            v.scroll(dy, cx);
+        });
+        assert_eq!(top, anchor, "{dy}: scrolled over rows with no height");
+        cx.run_until_parked();
+        let now = scroll_top(&v, cx);
+        let moved = measured_distance(&v, cx, anchor, now);
+        assert!((moved - dy).abs() < 0.01, "{dy}: {moved}");
+        // Back to the anchor for the next one.
+        v.update(cx, |v, cx| v.scroll_to_anchor(None, "heading-100", cx));
+        redraw(&v, cx);
+    }
+}
+
+#[test]
+fn key_scrolls_wait_for_the_rows_after_a_jump() {
+    let (v, cx) = tall_doc();
+    // To rows no frame has laid out yet.
+    for (dy, anchor, row) in [(60., "heading-150", 300), (-60., "heading-120", 240)] {
+        let top = in_one_update(&v, cx, |v, cx| {
+            v.scroll_to_anchor(None, anchor, cx);
+            v.scroll(dy, cx);
+        });
+        assert_eq!(top, (row, 0.), "{dy}: scrolled over rows with no height");
+        cx.run_until_parked();
+        let now = scroll_top(&v, cx);
+        let moved = measured_distance(&v, cx, (row, 0.), now);
+        assert!((moved - dy).abs() < 0.01, "{dy}: {moved}");
+    }
+}
+
+#[test]
+fn key_scrolls_faster_than_frames_cross_every_row() {
+    let (v, cx) = tall_doc();
+    let page = page(&v, cx);
+    // Five PageDowns before a frame: more than the rows measured below.
+    in_one_update(&v, cx, |v, cx| {
+        for _ in 0..5 {
+            v.scroll(page, cx);
+        }
+    });
+    cx.run_until_parked();
+    let down = scroll_top(&v, cx);
+    let moved = measured_distance(&v, cx, (0, 0.), down);
+    assert!((moved - 5. * page).abs() < 0.01, "{moved}");
+    assert_eq!(
+        cx.update(|_, cx| v.read(cx).tabs.active().unwrap().scroll_rest),
+        0.
+    );
+    // And back up, also after Bottom left unmeasured rows above.
+    for after_bottom in [false, true] {
+        if after_bottom {
+            cx.dispatch_action(Bottom);
+            redraw(&v, cx);
+        }
+        let from = scroll_top(&v, cx);
+        in_one_update(&v, cx, |v, cx| {
+            for _ in 0..3 {
+                v.scroll(-page, cx);
+            }
+        });
+        cx.run_until_parked();
+        let up = scroll_top(&v, cx);
+        let moved = measured_distance(&v, cx, from, up);
+        assert!((moved + 3. * page).abs() < 0.01, "{after_bottom}: {moved}");
+    }
+}
+
+#[test]
+fn key_scrolls_stop_at_the_edges() {
+    let (v, cx) = tall_doc();
+    let page = page(&v, cx);
+    // Past the top: nothing is left waiting, so no frame after frame.
+    cx.dispatch_action(PageDown);
+    in_one_update(&v, cx, |v, cx| {
+        v.scroll(-3. * page, cx);
+        let tab = v.tabs.active_mut().unwrap();
+        assert_eq!(tab.scroll_rest, 0.);
+        assert!(!tab.continue_scroll());
+    });
+    assert_eq!(scroll_top(&v, cx), (0, 0.));
+    // Past the bottom, from just above it.
+    cx.dispatch_action(Bottom);
+    redraw(&v, cx);
+    let bottom = scroll_top(&v, cx);
+    cx.dispatch_action(ScrollUp);
+    in_one_update(&v, cx, |v, cx| {
+        v.scroll(3. * page, cx);
+        assert_eq!(v.tabs.active().unwrap().scroll_rest, 0.);
+    });
+    assert_eq!(scroll_top(&v, cx), bottom);
+    // Space goes on to the end and stays there.
+    cx.dispatch_action(PageDown);
+    assert_eq!(scroll_top(&v, cx), bottom);
+}
+
+/// 400 paragraphs: one line each, but the last 40 many lines long.
+fn tall_end_doc() -> (Entity<Viewer>, &'static mut VisualTestContext) {
+    let mut md = String::new();
+    for i in 0..400 {
+        if i < 360 {
+            md.push_str(&format!("Paragraph {i}.\n\n"));
+        } else {
+            md.push_str(&format!("Paragraph {i}: {}\n\n", "more words ".repeat(60)));
+        }
+    }
+    let (v, cx) = open(vec![(PathBuf::from("/x/tall-end.md"), parsed(&md))]);
+    redraw(&v, cx);
+    (v, cx)
+}
+
+#[test]
+fn dragging_the_thumb_to_the_end_shows_the_end() {
+    let (v, cx) = tall_end_doc();
+    let (w, h, thumb) = thumb_now(&v, cx);
+    let x = px(w - 5.);
+    let grab = point(x, px(TAB_BAR_HEIGHT + thumb.len / 2.));
+    cx.simulate_mouse_down(grab, MouseButton::Left, Default::default());
+    // To the bottom of the track, a step at a time like a real drag, and
+    // held there for a few frames.
+    for y in [h / 2., h - 10., h + 100.] {
+        cx.simulate_mouse_move(point(x, px(y)), MouseButton::Left, Default::default());
+        cx.run_until_parked();
+    }
+    for _ in 0..3 {
+        redraw(&v, cx);
+    }
+    let dragged = scroll_top(&v, cx);
+    cx.simulate_mouse_up(
+        point(x, px(h + 100.)),
+        MouseButton::Left,
+        Default::default(),
+    );
+    cx.run_until_parked();
+    assert_eq!(scroll_top(&v, cx), dragged, "the release doesn't move it");
+    // Where End goes.
+    cx.dispatch_action(Top);
+    cx.dispatch_action(Bottom);
+    redraw(&v, cx);
+    let end = scroll_top(&v, cx);
+    assert!(end.0 > 390, "{end:?}");
+    assert_eq!(dragged, end);
+    // The thumb, now sized from the real heights, sits at the end.
+    let (_, _, thumb) = thumb_now(&v, cx);
+    assert!(
+        (thumb.top + thumb.len - (h - TAB_BAR_HEIGHT)).abs() < 0.5,
+        "{thumb:?}"
+    );
+    // And back up to the very top.
+    let on_thumb = point(x, px(TAB_BAR_HEIGHT + thumb.top + thumb.len / 2.));
+    cx.simulate_mouse_down(on_thumb, MouseButton::Left, Default::default());
+    cx.simulate_mouse_move(point(x, px(h / 2.)), MouseButton::Left, Default::default());
+    cx.simulate_mouse_move(point(x, px(-100.)), MouseButton::Left, Default::default());
+    cx.run_until_parked();
+    assert_eq!(scroll_top(&v, cx), (0, 0.));
+    cx.simulate_mouse_up(point(x, px(-100.)), MouseButton::Left, Default::default());
+}
+
+#[test]
+fn dragging_the_thumb_mid_track_follows_the_estimate() {
+    let (v, cx) = tall_end_doc();
+    let (w, h, thumb) = thumb_now(&v, cx);
+    let track = h - TAB_BAR_HEIGHT;
+    let x = px(w - 5.);
+    let grab_y = TAB_BAR_HEIGHT + thumb.len / 2.;
+    cx.simulate_mouse_down(point(x, px(grab_y)), MouseButton::Left, Default::default());
+    let (content, avg) = cx.update(|_, cx| {
+        let d = v.read(cx).thumb_drag.unwrap();
+        (d.content, d.avg)
+    });
+    // Just short of the bottom end: still the frozen estimate, no jump to
+    // the end. Checked before a frame measures the rows there.
+    let room = track - thumb.len;
+    let pos = scroll::position_for_thumb(room - 1., thumb.len, content, track, track);
+    let mut want = (0, 0.);
+    let got = in_one_update(&v, cx, |v, cx| {
+        let tab = v.tabs.active().unwrap();
+        want = scroll::locate(pos, tab.list.item_count(), |ix| {
+            measured(&tab.list, ix).estimate(avg)
+        });
+        v.drag_thumb(grab_y + room - 1., cx);
+    });
+    assert!((dragged_thumb(&v, cx).unwrap().top - (room - 1.)).abs() < 1e-3);
+    assert_eq!(got.0, want.0);
+    assert!((got.1 - want.1).abs() < 0.01, "{got:?} vs {want:?}");
+    assert!(got.0 < 395, "{got:?}");
+}
+
+#[test]
+fn going_down_right_after_bottom_is_already_at_the_end() {
+    let (v, cx) = tall_doc();
+    let t0 = Instant::now();
+    // Bottom parks the scroll top past the last row until the next frame:
+    // that's the end of the document, not rows waiting for a height.
+    in_one_update(&v, cx, |v, cx| {
+        v.tabs.active_mut().unwrap().scroll_to_end();
+        v.scroll(500., cx);
+        let tab = v.tabs.active_mut().unwrap();
+        assert_eq!(tab.scroll_rest, 0., "nothing left to wait for");
+        tab.motion.wheel(100., t0);
+        assert!(!tab.advance_motion(at(t0, 16)), "the glide is over");
+        // Up is another matter: the rows above get their heights first.
+        v.scroll(-500., cx);
+        assert_eq!(v.tabs.active().unwrap().scroll_rest, -500.);
+    });
+    cx.run_until_parked();
+    let end = with_tab(&v, cx, |tab| {
+        let (above, content, _) = tab.extent();
+        content - above
+    });
+    assert!(
+        (end - 500. - viewport_height(cx)).abs() < 0.01,
+        "500 px above the end: {end}"
+    );
+}
+
+#[test]
+fn going_up_right_after_bottom_with_measured_tall_tail_is_not_lost() {
+    // Visit the bottom first so the tall final paragraph is already measured,
+    // then jump to Bottom and press Up in the same update (before layout
+    // resolves the end sentinel). The Up step must not be consumed against the
+    // sentinel and lost when GPUI positions the viewport at the end.
+    let mut md = String::new();
+    for i in 0..40 {
+        md.push_str(&format!("Short paragraph {i}.\n\n"));
+    }
+    md.push_str(&"very long final paragraph words ".repeat(300));
+    let (v, cx) = open(vec![(PathBuf::from("/x/tall-last.md"), parsed(&md))]);
+    cx.dispatch_action(Bottom);
+    cx.run_until_parked();
+    let at_end = scroll_top(&v, cx);
+
+    in_one_update(&v, cx, |v, cx| {
+        v.tabs.active_mut().unwrap().scroll_to_end();
+        v.scroll(-60., cx);
+        assert_eq!(
+            v.tabs.active().unwrap().scroll_rest,
+            -60.,
+            "sentinel must defer upward scroll until layout"
+        );
+    });
+    cx.run_until_parked();
+    let after_up = scroll_top(&v, cx);
+    assert!(
+        after_up.0 < at_end.0 || after_up.1 < at_end.1 - 30.,
+        "Up after warm Bottom was lost: at_end={at_end:?}, after_up={after_up:?}"
+    );
+}
+
+#[test]
+fn leaving_the_bottom_thumb_pin_by_one_pixel_does_not_jump_back() {
+    let (v, cx) = tall_end_doc();
+    let (w, h, thumb) = thumb_now(&v, cx);
+    let track = h - TAB_BAR_HEIGHT;
+    let room = track - thumb.len;
+    let x = px(w - 5.);
+    let grab_y = TAB_BAR_HEIGHT + thumb.len / 2.;
+    cx.simulate_mouse_down(point(x, px(grab_y)), MouseButton::Left, Default::default());
+
+    // Drag to the bottom end and let layout measure the tall final rows.
+    cx.simulate_mouse_move(
+        point(x, px(grab_y + room + 10.)),
+        Some(MouseButton::Left),
+        Default::default(),
+    );
+    cx.run_until_parked();
+    let pinned = scroll_top(&v, cx);
+    assert!(pinned.0 >= 390, "expected to reach tall tail: {pinned:?}");
+
+    // Move just 1 px up from the bottom pin: must stay near the end instead
+    // of jumping back to the stale drag-start estimate (~row 375).
+    cx.simulate_mouse_move(
+        point(x, px(grab_y + room - 1.)),
+        Some(MouseButton::Left),
+        Default::default(),
+    );
+    cx.run_until_parked();
+    let left_pin = scroll_top(&v, cx);
+    assert!(
+        left_pin.0 >= pinned.0.saturating_sub(2),
+        "leaving bottom pin by 1px jumped from {pinned:?} to {left_pin:?}"
+    );
+    cx.simulate_mouse_up(
+        point(x, px(grab_y + room - 1.)),
+        MouseButton::Left,
+        Default::default(),
+    );
+}
+
+#[test]
+fn pending_scroll_waits_for_resize_layout_before_consuming_distance() {
+    // Queue a pending upward scroll, then narrow the window before the next
+    // frame. `Viewer::render` must defer consuming `scroll_rest` on the resize
+    // frame while GPUI still holds stale heights from the old width.
+    let mut md = String::new();
+    for i in 0..80 {
+        md.push_str(&format!(
+            "Paragraph {i}: {}\n\n",
+            "wrapping text ".repeat(20)
+        ));
+    }
+    let (v, cx) = open(vec![(PathBuf::from("/x/resize-pending.md"), parsed(&md))]);
+    cx.dispatch_action(Bottom);
+    cx.run_until_parked();
+    let handle = cx.window_handle();
+
+    // Queue an upward scroll and resize narrower before the deferred refresh.
+    cx.update(|window, cx| {
+        v.update(cx, |this, cx| {
+            this.tabs.active_mut().unwrap().scroll_rest = -200.;
+            cx.notify();
+        });
+        window.resize(size(px(360.), px(600.)));
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        with_tab(&v, cx, |t| t.scroll_rest),
+        0.,
+        "pending scroll must still finish after resize layout"
+    );
+    // Verify we landed cleanly near the bottom without jumping to row 0.
+    let top = scroll_top(&v, cx);
+    assert!(top.0 > 40, "unexpected jump after resize: {top:?}");
+    let _ = handle;
+}
+
+/// Where the first line of an image block that starts the document is: its
+/// left edge and the middle of its line.
+fn first_row_origin(cx: &mut VisualTestContext) -> (f32, f32) {
+    let w = cx.update(|window, _| f32::from(window.viewport_size().width));
+    let column = w.min(render::CONTENT_MAX_WIDTH);
+    // Centered column, `px_8` side padding, `pt_8` above the first row.
+    ((w - column) / 2. + 32., TAB_BAR_HEIGHT + 32. + 10.)
+}
+
+/// Opens `path` showing `src` in a new window and clicks `dx` px right of
+/// the first row's left edge.
+fn click_first_row_of(
+    path: PathBuf,
+    src: &str,
+    dx: f32,
+) -> (Entity<Viewer>, &'static mut VisualTestContext) {
+    let (v, cx) = open(vec![(path, parsed(src))]);
+    cx.run_until_parked();
+    // Images loaded since the first frame: lay them out.
+    redraw(&v, cx);
+    let (x, y) = first_row_origin(cx);
+    cx.simulate_click(point(px(x + dx), px(y)), Default::default());
+    cx.run_until_parked();
+    (v, cx)
+}
+
+/// `click_first_row_of` for `/docs/images.md`, returning the URL handed to
+/// the system, if any.
+fn click_first_row(src: &str, dx: f32) -> Option<String> {
+    let (_, cx) = click_first_row_of(PathBuf::from("/docs/images.md"), src, dx);
+    cx.opened_url()
+}
+
+#[test]
+fn repeated_unsupported_scheme_images_are_each_clickable() {
+    // Two identical `ftp://` images used the URL as their ElementId, so
+    // they shared click state and only one of them could be clicked.
+    let src = "![a](ftp://x/a.png) ![a much longer alt text for the second one](ftp://x/a.png)";
+    for dx in [5., 200.] {
+        assert_eq!(
+            click_first_row(src, dx).as_deref(),
+            Some("ftp://x/a.png"),
+            "click at +{dx}px"
+        );
+    }
+}
+
+/// An image cache that serves `image` for every resource.
+struct OneImage(Arc<gpui::RenderImage>);
+
+impl gpui::ImageCache for OneImage {
+    fn load(
+        &mut self,
+        _: &gpui::Resource,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<Result<Arc<gpui::RenderImage>, gpui::ImageCacheError>> {
+        Some(Ok(self.0.clone()))
+    }
+}
+
+/// The rows of a document under an image cache, recording each row's height.
+struct CachedRows {
+    rows: DocRows,
+    cache: Entity<OneImage>,
+    heights: Rc<RefCell<Vec<f32>>>,
+}
+
+impl Render for CachedRows {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let heights = self.heights.clone();
+        let rows = &self.rows;
+        gpui::image_cache(self.cache.clone()).child(
+            div()
+                .w(px(920.))
+                .on_children_prepainted(move |bounds, _, _| {
+                    *heights.borrow_mut() =
+                        bounds.iter().map(|b| f32::from(b.size.height)).collect()
+                })
+                .children((0..rows.rows.len()).map(|ix| {
+                    render::render_row(&rows.doc, &rows.rows[ix], ix, &rows.rcx, window, cx)
+                })),
+        )
+    }
+}
+
+fn frame(height: u32, delay_ms: u32) -> image::Frame {
+    image::Frame::from_parts(
+        image::RgbaImage::new(10, height),
+        0,
+        0,
+        image::Delay::from_numer_denom_ms(delay_ms, 1),
+    )
+}
+
+#[test]
+fn animated_images_advance_past_their_first_frame() {
+    // A real two-frame GIF reaches GPUI as an animated image.
+    let dir = TempDir::new("gif");
+    let path = dir.join("anim.gif");
+    {
+        let mut gif = image::codecs::gif::GifEncoder::new(std::fs::File::create(&path).unwrap());
+        gif.encode_frames([frame(10, 1), frame(10, 1)]).unwrap();
+    }
+    let cx = Box::leak(Box::new(TestAppContext::single()));
+    let resource = gpui::Resource::Path(Arc::from(path.as_path()));
+    let (task, _) = cx.update(|cx| cx.fetch_asset::<gpui::ImgResourceLoader>(&resource));
+    cx.run_until_parked();
+    let decoded = futures::FutureExt::now_or_never(task).expect("GIF decoded");
+    assert_eq!(decoded.unwrap().frame_count(), 2);
+
+    // GPUI keeps an image's frame (and requests the next one) only for an
+    // `img` with an ElementId; without one, an animated image stays on its
+    // first frame. The frames here differ in height, so the row's height
+    // says which one was laid out: 10 px for the first, 30 for the second,
+    // which then stays for an hour.
+    let doc = Arc::new(markdown::parse("![anim](anim.gif)"));
+    let image = Arc::new(gpui::RenderImage::new(vec![
+        frame(10, 1),
+        frame(30, 3_600_000),
+    ]));
+    let heights = Rc::new(RefCell::new(Vec::new()));
+    let (view, cx) = cx.add_window_view(|_, cx| CachedRows {
+        rows: DocRows {
+            rows: Arc::new(Rows::from_document(&doc)),
+            doc,
+            rcx: RenderCx {
+                theme: Theme::light(),
+                ui_font: fonts().ui,
+                mono_font: fonts().mono,
+                base_dir: Arc::from(dir.as_ref()),
+                viewer: WeakEntity::new_invalid(),
+                code_scroll: Default::default(),
+            },
+        },
+        cache: cx.new(|_| OneImage(image)),
+        heights: heights.clone(),
+    });
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        cx.update(|_, cx| view.update(cx, |_, cx| cx.notify()));
+        cx.run_until_parked();
+        seen.push(heights.borrow()[0]);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Row 0: 32 px above, 16 below the image.
+    assert_eq!(seen.first(), Some(&(32. + 10. + 16.)), "{seen:?}");
+    assert_eq!(seen.last(), Some(&(32. + 30. + 16.)), "{seen:?}");
+}
+
+#[test]
+fn linked_images_follow_their_link() {
+    // A standalone `[![alt](img)](dest)` used to drop `dest`: clicking the
+    // image did nothing.
+    let dir = TempDir::new("linked-images");
+    let base = normalize(&dir);
+    image::RgbaImage::new(40, 40)
+        .save(base.join("narrow.png"))
+        .unwrap();
+    image::RgbaImage::new(200, 40)
+        .save(base.join("wide.png"))
+        .unwrap();
+    std::fs::write(base.join("docs.md"), "# Docs").unwrap();
+    let page = base.join("index.md");
+    let click = |src: &str, dx: f32| {
+        let (_, cx) = click_first_row_of(page.clone(), src, dx);
+        cx.opened_url()
+    };
+    // Each badge on a line follows its own link.
+    let badges = "[![A](narrow.png)](https://a.example) [![B](wide.png)](https://b.example)";
+    assert_eq!(click(badges, 5.).as_deref(), Some("https://a.example"));
+    assert_eq!(click(badges, 100.).as_deref(), Some("https://b.example"));
+    // An image GPUI can't load follows the link around it, not its own URL.
+    let src = "[![d](data:image/png;base64,AAAA)](https://d.example) ![f](ftp://x/f.png)";
+    assert_eq!(click(src, 5.).as_deref(), Some("https://d.example"));
+    // Without a link, an image isn't clickable.
+    assert_eq!(click("![plain](narrow.png)", 5.), None);
+    // Links go through the same routing as text links: a Markdown file
+    // opens in a tab.
+    let (v, cx) = click_first_row_of(page.clone(), "[![Docs](narrow.png)](docs.md)", 5.);
+    assert_eq!(cx.opened_url(), None);
+    assert_eq!(titles(&v, cx), ["index.md", "docs.md"]);
+}
+
+#[test]
+fn switching_or_reloading_from_animated_gif_to_static_png_does_not_panic() {
+    // Regression: GPUI indexes `RenderImage::data[frame_index]` from the
+    // persisted `ImgState`. If two tabs (or a reloaded document) shared the
+    // same `GlobalElementId`, switching from an animated GIF on frame >= 1 to
+    // a 1-frame PNG at the same row panicked out-of-bounds.
+    let dir = TempDir::new("gif-switch");
+    let base = normalize(&dir);
+    {
+        // GIF delays are stored in 10 ms centiseconds: 10 ms for frame 0, then
+        // 60 s for frame 1 so `frame_index` stays at 1 after advancing.
+        let mut gif = image::codecs::gif::GifEncoder::new(
+            std::fs::File::create(base.join("anim.gif")).unwrap(),
+        );
+        gif.encode_frames([frame(10, 10), frame(10, 60_000)])
+            .unwrap();
+    }
+    image::RgbaImage::new(20, 20)
+        .save(base.join("still.png"))
+        .unwrap();
+
+    let (v, cx) = open(vec![
+        (base.join("png.md"), parsed("![still](still.png)")),
+        (base.join("gif.md"), parsed("![anim](anim.gif)")),
+    ]);
+    // Wait for `anim.gif` to decode (height 10 px -> row 58 px), then advance
+    // past its 10 ms frame 0 delay into frame 1.
+    for _ in 0..4 {
+        cx.update(|_, cx| v.update(cx, |_, cx| cx.notify()));
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let gif_row_h = cx.update(|_, cx| {
+        v.read(cx)
+            .active_list()
+            .unwrap()
+            .bounds_for_item(0)
+            .map(|b| f32::from(b.size.height))
+    });
+    assert_eq!(gif_row_h, Some(32. + 10. + 16.));
+
+    // Switch to `png.md` (1-frame PNG at row 0): must not inherit frame 1.
+    // Pump one extra frame so the async PNG decode finishes and lays out.
+    cx.dispatch_action(NextTab);
+    cx.run_until_parked();
+    cx.update(|_, cx| v.update(cx, |_, cx| cx.notify()));
+    cx.run_until_parked();
+    assert_eq!(active(&v, cx).as_deref(), Some("png.md"));
+    let png_row_h = cx.update(|_, cx| {
+        v.read(cx)
+            .active_list()
+            .unwrap()
+            .bounds_for_item(0)
+            .map(|b| f32::from(b.size.height))
+    });
+    assert_eq!(png_row_h, Some(32. + 20. + 16.));
+
+    // Switch back to `gif.md`, advance past frame 0 again, then live-reload to
+    // the 1-frame PNG at row 0: must not panic either.
+    cx.dispatch_action(PrevTab);
+    for _ in 0..4 {
+        cx.update(|_, cx| v.update(cx, |_, cx| cx.notify()));
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    cx.update(|_, cx| {
+        v.update(cx, |this, cx| {
+            this.tabs
+                .active_mut()
+                .unwrap()
+                .replace(parsed("![still](still.png)"));
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| v.update(cx, |_, cx| cx.notify()));
+    cx.run_until_parked();
+    let reloaded_h = cx.update(|_, cx| {
+        v.read(cx)
+            .active_list()
+            .unwrap()
+            .bounds_for_item(0)
+            .map(|b| f32::from(b.size.height))
+    });
+    assert_eq!(reloaded_h, Some(32. + 20. + 16.));
 }

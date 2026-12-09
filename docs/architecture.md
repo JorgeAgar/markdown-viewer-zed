@@ -7,7 +7,7 @@
 ├── src/
 │   ├── main.rs        Entry point: IPC/events, key bindings, font choice, window creation
 │   ├── platform/      OS integration; unix.rs owns Unix sockets, windows.rs owns named pipes, mac.rs handles Finder/Dock
-│   ├── cli.rs         Argument parsing, help text, socket path and message format (GUI-free)
+│   ├── cli.rs         Argument parsing, help text, socket directory and message format (GUI-free)
 │   ├── viewer.rs      The `Viewer` view: tabs, actions, live reload, drag & drop, file loading
 │   ├── tabs.rs        `Tabs<T>`: the tab list and active index (GUI-free, unit-tested)
 │   ├── graphics.rs    Display math and Mermaid → images: background rendering + LRU cache
@@ -15,7 +15,7 @@
 │   ├── rows.rs        `Rows`: splits large top-level blocks into virtualized list rows, and finds the scroll row again after a reload (GUI-free, unit-tested)
 │   ├── scroll.rs      Smooth wheel glides, touchpad flings, scrollbar geometry (GUI-free, unit-tested)
 │   ├── http.rs        Lazy HTTP(S) image transport on the blocking pool
-│   ├── links.rs       Link routing (`classify_link`), percent-decoding, anchor lookup (GUI-free)
+│   ├── links.rs       Link routing (`classify_link`), percent-decoding, anchor and footnote lookup (GUI-free)
 │   └── theme.rs       Light and dark palettes
 ├── crates/mdview-core/  The GUI-free core, a separate crate so it can't depend on GPUI
 │   └── src/
@@ -33,7 +33,7 @@
 ```mermaid
 flowchart TD
     main["main.rs<br/>startup, IPC, key bindings"]
-    cli["cli.rs<br/>parse_args(), encode/decode_paths()"]
+    cli["cli.rs<br/>parse_args(), runtime_dir(), fallback_dir(), encode/decode_paths()"]
     viewer["viewer.rs<br/>Viewer: tabs, actions, reload"]
     tabs["tabs.rs<br/>Tabs: list + active index"]
     subgraph core["crates/mdview-core (no GPUI)"]
@@ -48,7 +48,7 @@ flowchart TD
     render["render.rs<br/>render_row() → AnyElement"]
     rows["rows.rs<br/>Rows::from_document()"]
     scroll["scroll.rs<br/>Motion, thumb(), locate()"]
-    links["links.rs<br/>classify_link() → LinkTarget"]
+    links["links.rs<br/>classify_link() → LinkTarget<br/>heading_place(), footnote_place() → Place"]
     theme["theme.rs<br/>Theme"]
     gpui[("crates/gpui<br/>GPUI (vendored)")]
     cmark[("pulldown-cmark")]
@@ -74,6 +74,8 @@ flowchart TD
     render --> theme
     render --> links
     viewer --> links
+    links --> markdown
+    links --> rows
     http["http.rs<br/>lazy HTTP(S) image transport"]
     main --> http
     http --> gpui
@@ -134,10 +136,20 @@ classDiagram
         checked: Option~bool~
         blocks: Vec~Block~
     }
+    class Image {
+        url: String
+        alt: String
+        link: Option~String~  [![alt](url)](link)
+    }
     class RichText {
         text: String
         spans: Vec~Span~
-        links: Vec~String~
+        links: Vec~Link~
+    }
+    class Link {
+        <<enum>>
+        Url(String)
+        Footnote(label)
     }
     class Span {
         range: Range~usize~
@@ -146,9 +158,11 @@ classDiagram
     }
     Document --> Block
     Block --> ListItem
+    Block --> Image
     Block --> RichText
     ListItem --> Block
     RichText --> Span
+    RichText --> Link
 ```
 
 Top-level blocks are projected into display rows by `rows.rs` (see
@@ -178,9 +192,7 @@ classDiagram
         code_scroll: CodeScrollMap  shared horizontal scroll per split code block
         mtime: Option~SystemTime~
         list: ListState  scroll + measured heights
-        leading_measured: bool  rows above the scroll top are measured
-        last_viewport_width: Option~Pixels~
-        page_up_rest: Option~PageUpRest~  rest of a PageUp split across frames
+        scroll_rest: f32  rest of a key scroll, either way, for later frames
         motion: Motion  wheel glide or touchpad fling in progress
     }
     class Tabs~T~ {
@@ -197,8 +209,10 @@ classDiagram
   the open dialog) handles them in order so the last path ends up active,
   whether it was already open or not (`Viewer::show_path`, used by
   `Viewer::new` and `Viewer::open_paths`).
-  `Viewer::open_paths` skips directories (whereas startup loads every CLI
-  argument, showing an error tab for a directory).
+  Paths delivered after startup skip directories (`viewer::openable`, used by
+  `Viewer::open_paths` and by `deliver_paths` when it recreates a closed
+  window), whereas startup loads every CLI argument, showing an error tab for
+  a directory.
 - Closing a tab keeps the active tab if it's still open. Closing the active
   tab activates its right neighbor, or its left one if it was the last
   (`Tabs::close`). Next/previous tab wrap around.
@@ -211,9 +225,13 @@ classDiagram
   `Ctrl+R`, and those whose on-disk state changed (appeared, vanished, or
   changed mtime/size) for live reload (see
   [rendering.md](rendering.md#markdown-images)).
-- The open-file dialog (`Ctrl+O` / `Cmd+O`) starts in the active tab's parent
-  directory, falling back to `last_open_dir` (in-memory only, updated as files
-  are opened) and then the process working directory.
+- The open-file dialog (`Ctrl+O` / `Cmd+O`, `viewer::prompt_open`) starts in
+  the active tab's parent directory, falling back to `last_open_dir`
+  (in-memory only, updated as files are opened) and then the process working
+  directory. The focused viewer handles `Open` and stops it there. When no
+  viewer does (no window, or focus elsewhere), an app-level handler in
+  `serve_paths` shows the same dialog from the working directory and sends
+  the chosen files down the path channel, like IPC.
 
 ## Threads
 
@@ -250,13 +268,64 @@ flowchart LR
 
 ## Single-instance protocol
 
-The socket lives at `$XDG_RUNTIME_DIR/mdview.sock`, or
-`$TMPDIR/mdview-$USER.sock` when `XDG_RUNTIME_DIR` isn't set. The protocol is
-deliberately trivial: the client writes absolute paths separated by `\n` and
-closes the connection. An empty message just raises the window.
-`cli::encode_paths` / `cli::decode_paths` implement it. Because it's text,
-it can't carry every path: non-UTF-8 bytes arrive as U+FFFD, a `\n` inside
-a path splits it, and a `\r` before a `\n` is dropped.
+`platform/unix.rs` implements it; `cli.rs` holds the pure parts (where the
+socket lives, the message format).
+
+**Where.** The socket is `mdview-2.sock` in `$XDG_RUNTIME_DIR`
+(`cli::runtime_dir`). The XDG spec makes that directory private to the user,
+but mdview doesn't take it on trust: before every use it strips any trailing
+`/` or `/.`, checks every ancestor up to `/` (owned by the current uid or
+root, and writable by nobody else unless sticky, with no `..` components or
+foreign-owned symlinks), and checks the directory itself with `lstat` (real
+directory, not a symlink, owned by the current uid, mode 0700). When
+`XDG_RUNTIME_DIR` is unset (always on macOS, often over SSH), empty or
+relative, or fails that check (mdview then prints why), the socket is in
+`$TMPDIR/mdview-$UID/` instead (`cli::fallback_dir`), with the same ancestor
+and `lstat` checks. If a check fails, mdview prints why and runs as a
+separate instance.
+
+Since the directory and its ancestors are safe from other users, other users
+can't connect to the socket or plant one, even in the moment between `bind()`
+and the `chmod` that makes the socket mode 0600. The lock file is opened with
+`O_NOFOLLOW | O_NONBLOCK`, verified via `fstat` as a regular file owned by
+the user with no group or other bits, and `fchmod`-ed to `0600` if a
+restrictive umask stripped owner permissions. This protects against other
+users, not against processes running as the same user.
+
+**Versions.** The `2` in `mdview-2.sock` (and `mdview-2.lock`) is the wire
+protocol version, bumped with every incompatible change to the message.
+mdview 0.2.0 and older used `mdview.sock` with one path per line. With
+different names, an upgraded client and an older running instance (or the
+reverse) don't see each other, so each launch opens its own window instead
+of sending paths the other side would silently drop.
+
+**Message.** The client writes one message and closes the connection: a
+little-endian `u32` body length, then for each absolute path a little-endian
+`u32` byte count and the path's raw OS bytes. An empty list just raises the
+window. Paths are never empty and never contain NUL (neither can be a Unix
+path), and a message carries at most `cli::MAX_PATHS` (65,536) of them; a
+message that breaks these rules is dropped whole.
+`cli::encode_paths` / `cli::decode_paths` implement it. Because it
+carries the bytes and not a display string, every Unix path arrives exactly
+as given: newlines, a trailing `\r` and non-UTF-8 bytes included.
+
+**Limits.** The body is capped at `cli::MAX_MESSAGE` (16 MiB, like the
+Windows pipe): the listener checks the header before it reads anything, and
+a client with more paths than fit (or more than `MAX_PATHS`) opens its own
+window. The listener reads one client at a time and gives each 2 seconds for
+its whole message, so a client that stalls or trickles bytes can't block
+later handoffs. Truncated,
+oversized, malformed or late messages are dropped without stopping the
+listener.
+
+**Taking over.** Only a launch that can't connect takes the lock
+(`flock` on `mdview-2.lock` next to the socket, which is never deleted). Under
+the lock it connects again, because another launch may have just become the
+server; if nobody answers, the socket is stale, so it removes it and binds its
+own. Two launches started together therefore elect one server instead of
+unlinking each other's socket. At exit, `cleanup()` takes the lock (and
+leaves everything alone if it can't) and removes the socket only if its `(dev, inode)` is still the one this process
+bound, so it can't delete a newer instance's socket.
 
 ```mermaid
 sequenceDiagram
@@ -265,15 +334,22 @@ sequenceDiagram
     participant L as IPC listener thread
     participant UI as Main thread (Viewer)
 
-    C->>S: connect()
+    C->>S: connect() (no lock)
     alt An instance is running
-        C->>S: write("/abs/path/b.md")
+        C->>S: write(len, [len, bytes of /abs/path/b.md])
         C-->>C: exit(0) (~4 ms total)
-        S->>L: accept() + read_to_string
+        S->>L: accept() + read the frames (2 s deadline, 16 MiB cap)
         L->>UI: unbounded_send(paths)
         UI->>UI: open_paths() → new tab, activate_window()
-    else Nothing is listening (or a stale socket)
-        C->>C: remove the stale file, bind(), become the server
+    else Nothing answered
+        C->>C: flock(mdview-2.lock)
+        C->>S: connect() again
+        alt Another launch became the server meanwhile
+            C->>S: unlock, write(message), exit(0)
+        else Still nobody (missing or stale socket)
+            C->>C: remove the stale file, bind() mode 0600, record (dev, inode), unlock
+            C->>C: become the server
+        end
     end
 ```
 
@@ -282,19 +358,39 @@ for benchmarks and debugging.
 
 ## Links
 
-`links::classify_link` decides what clicking a link does (it returns a
+A clickable span of a `RichText` points into its `links`, a list of
+`markdown::Link`s. Clicking a `Link::Footnote(label)` (a footnote
+reference, `[^label]`) scrolls the current tab to that footnote's
+definition, wherever it's nested (`links::footnote_place`, which matches
+labels ignoring case, like pulldown-cmark). For a `Link::Url`,
+`links::classify_link` decides what clicking it does (it returns a
 `LinkTarget`, which `render::open_link` acts on):
 
 | Link | Action |
 | --- | --- |
-| `#anchor` | Scroll the current tab to the heading whose slug matches |
+| `#anchor` | Scroll the current tab to the heading whose slug matches, wherever it is nested |
 | `http(s)://…`, `mailto:` | Open with the system handler (`cx.open_url`) |
 | Relative or absolute `*.md` (with an optional `#anchor`) | Open in a tab (or switch to it), then scroll to the anchor |
 | Any other local file | Open with the system handler (percent-encoded `file://…`) |
 
 Anchor slugs follow GitHub's rules (`markdown::slugify`) and are matched
-case-insensitively (`links::heading_index`). Only top-level headings can be
-anchor targets. The path and the anchor are percent-decoded separately, so
+case-insensitively (`links::heading_place`). A repeated slug gets a numbered
+suffix, as `github-slugger` does: the parser counts every heading in the
+document, at any level or nesting depth, so the first `# Setup` is `#setup`,
+the next `#setup-1`, then `#setup-2`, and a suffix that a heading already
+uses (a literal `# Setup 1`) is skipped. Every slug in a document is
+unique. A bare `#` matches no heading.
+
+Any heading is an anchor target, including one nested in a quote, a list
+item or a footnote, at any depth. `links::heading_place` returns a
+`rows::Place`: the top-level block, plus which list item or quote child
+holds the heading, because `rows.rs` gives each of those its own row.
+`Rows::row_for_place` turns that into the row to scroll to, so a heading in
+the fifth item of a list lands on that item, not on the top of the list.
+Deeper nesting is drawn inside that row. A link to another file's anchor
+(`other.md#inside`) goes through the same lookup once the tab is open.
+Footnote definitions are found the same way, and separately from headings,
+so `[^why]` and a `# Why` heading never shadow each other. The path and the anchor are percent-decoded separately, so
 `a%23b.md` is a file named `a#b.md`. Only `://` and `mailto:` count as
 external; a query string (`b.md?x=1`) stays part of the file name.
 
@@ -325,9 +421,19 @@ with an inaccessible title bar on small desktops.
 GPUI uses Metal and native macOS text rendering. `platform/mac.rs` registers
 LaunchServices file-open events and Dock reopen events before the application
 runs, queueing them on the same foreground channel as IPC. File URLs are
-decoded with the existing URL library. Event delivery reuses the current
-window; if it was closed, it creates the same Viewer again. Closing the last
-window keeps the macOS app running; Quit exits and cleans up its Unix socket.
+decoded with the existing URL library. Event delivery (`deliver_paths`)
+reuses the current window; if it was closed, it creates the same Viewer
+again, skipping directories as `Viewer::open_paths` does. On macOS it also
+calls `cx.activate(true)`, because raising a window doesn't bring the app in
+front of the Terminal or Finder that sent the paths (gated to macOS and tests
+so Linux doesn't log unimplemented activation). Closing the last window keeps
+the macOS app running; Quit exits and cleans up its Unix socket.
+`File → Open…` and `Cmd+O` keep working then: `serve_paths` registers a single
+app-level `Open` handler, which keeps the menu item enabled, picks the starting
+directory from the tracked viewer if open (else the working directory), drops
+empty or directory-only results, and feeds chosen files into the same channel
+so the one tracked window handle is reused—or recreated even if the window was
+closed while the dialog was up.
 Event-registration hooks delegate to GPUI and let headless tests
 exercise event delivery. Shared `viewer_window_options` preserves the native
 window contract across initial opens and reopens. Command shortcuts and native
@@ -338,8 +444,12 @@ Helvetica Neue and Menlo are available as native font fallbacks.
 flowchart LR
     finder["Finder: file URLs"] --> events["Decode paths and queue event"]
     dock["Dock: reopen"] --> events
+    menu["File → Open… / Cmd+O"] --> dialog["Open dialog"]
+    dialog -->|chosen files| events
     events --> foreground["Foreground event handler"]
     foreground --> exists{"Window exists?"}
-    exists -->|yes| reuse["Open tabs and activate"]
+    exists -->|yes| reuse["Open tabs"]
     exists -->|no| recreate["Create Viewer with requested files"]
+    reuse --> activate["Activate the app"]
+    recreate --> activate
 ```

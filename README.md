@@ -47,12 +47,15 @@ as diagrams. Math is supported: inline `$…$` becomes Unicode text (`x²`,
 `α ≤ β`), while `$$…$$` and ```` ```math ```` blocks are typeset like KaTeX.
 
 Standalone images load from local files or HTTP(S) URLs in the background,
-with alt text shown if loading fails. Reloading reads changed local images
-again (`Ctrl+R` reads all of them).
+with alt text shown if loading fails. Animated GIFs play, a linked image (such
+as a CI badge) opens its link when clicked, and reloading reads changed local
+images again (`Ctrl+R` reads all of them).
 
 You can also drag files onto the window. Clicking a link to a local `.md` file
-opens it in a new tab, and `#anchor` links scroll to the matching heading. Open
-files reload automatically when they change on disk.
+opens it in a new tab, `#anchor` links scroll to the matching heading (repeated
+headings are `#name-1`, `#name-2`…, as on GitHub), and footnote references
+jump to their footnote. Open files reload automatically when they change on
+disk.
 
 `-n` / `--new` starts a separate instance. `MDVIEW_FONT` and `MDVIEW_MONO_FONT`
 override the fonts. macOS prefers Helvetica Neue when Inter and IBM Plex Sans
@@ -61,7 +64,8 @@ are unavailable, preserving bold and italic formatting.
 ## Why it starts fast
 
 - **Single instance (the same approach as Zed's CLI).** The first `mdview`
-  listens on `$XDG_RUNTIME_DIR/mdview.sock`. Later runs send their paths over
+  listens on `$XDG_RUNTIME_DIR/mdview-2.sock` (or in a private
+  `$TMPDIR/mdview-$UID/` directory when that's unset or not private). Later runs send their paths over
   that socket and exit right away, so they skip GPU, window and font setup.
   The paths open as tabs in the window that's already running.
 - **Files are parsed in parallel with startup.** A worker thread reads and

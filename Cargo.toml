@@ -34,6 +34,11 @@ resvg = { version = "0.45", default-features = false, features = ["text", "syste
 image = { version = "0.25", default-features = false }
 ttf-parser = "0.25"
 
+# Already in GPUI's tree (same version): O_NOFOLLOW for the single-instance
+# lock file, whose value differs between platforms and architectures.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # Native IPC reuses GPUI's Windows API crate; no Linux dependency change.
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"] }
@@ -42,9 +47,10 @@ windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", 
 embed-resource = "3.0"
 
 [dev-dependencies]
-# Golden images for display math (src/graphics/tests.rs). Already compiled
+# Golden images for display math (src/graphics/tests.rs) and an animated GIF
+# (src/viewer/app_tests.rs). Already compiled
 # in through GPUI, with these features; listed so the tests don't rely on it.
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "gif"] }
 # Headless GPUI (TestAppContext, test platform) for the Viewer tests in
 # src/viewer/app_tests.rs. Dev-dependency features aren't unified into
 # `cargo build --release` (resolver 3), so none of it reaches the binary.

@@ -56,11 +56,11 @@ flowchart TD
 | Inline LaTeX | `crates/mdview-core/tests/latex.rs` | The Unicode output of every symbol, function, accent and structure |
 | Properties | `crates/mdview-core/tests/props.rs` | Panics and broken invariants on generated input: spans inside the text, on char boundaries, sorted, non-overlapping; valid link indices; highlight ranges for every language; LaTeX italic ranges |
 | Spec examples | `crates/mdview-core/tests/spec.rs`, `data/` | The same invariants on all CommonMark 0.31.2 and GFM examples, plus block counts against the spec's HTML |
-| Pure app logic | `src/tabs.rs`, `src/links.rs`, `src/cli.rs`, `src/rows.rs`, `src/scroll.rs` | Tab dedupe and active tab after closing; link routing and percent decoding; argument parsing and the socket message format; row splitting, code chunking and highlight slicing; wheel glides, flings and scrollbar geometry |
+| Pure app logic | `src/tabs.rs`, `src/links.rs`, `src/cli.rs`, `src/rows.rs`, `src/scroll.rs` | Tab dedupe and active tab after closing; link routing and percent decoding; argument parsing and the socket message format; row splitting, code chunking and highlight slicing; wheel glides, flings, the room to unmeasured rows and scrollbar geometry |
 | Image HTTP | `src/http.rs`, `src/viewer/app_tests.rs` | Loopback downloads, redirects, HTTP errors, and the viewer requesting URL images |
 | Theme | `src/theme.rs` | Contrast of every color on its background in both themes (see [Theme contrast](#theme-contrast)) |
 | Graphics | `src/graphics/tests.rs`, `tests/golden/math/` | Display math against golden images; Mermaid diagrams render, aren't blank and stay under the size limit; bad input gives an error, not a panic |
-| Viewer | `src/viewer.rs`, `src/viewer/app_tests.rs` | Tabs, actions, live reload (on a fake clock) and what it keeps (the section in view, a shortened paragraph shown, local images read again), scrolling (PageUp steps after a jump, split code blocks scrolling sideways together, a vertical wheel over code, wheel glides and flings, dragging the scrollbar), anchors, link clicks, and drawing every example document in light and dark |
+| Viewer | `src/viewer.rs`, `src/viewer/app_tests.rs` | Tabs, actions, live reload (on a fake clock) and what it keeps (the section in view, a shortened paragraph shown, local images read again), scrolling (key, touchpad and wheel scrolls never crossing unmeasured rows after a reload or jump, split code blocks scrolling sideways together, a vertical wheel over code, wheel glides and flings, dragging the scrollbar), anchors, link clicks, image clicks and animated images, and drawing every example document in light and dark |
 | Binary | `tests/cli.rs` | `--help`, the warm path (paths sent to a running instance), stale sockets; with `MDVIEW_E2E=1`, real windows for every example and odd inputs |
 | Docs | `tests/docs_sync.rs` | Key bindings missing from the README or `--help`, broken links and anchors, paths that no longer exist |
 | Guards | `scripts/guards/` | New runtime dependencies, binary growth over 3%, `crates/gpui` out of sync with its patch |
@@ -214,6 +214,16 @@ and reopening an empty window. URL event tests cover escaped and Unicode
 Finder paths and reject non-file URLs. Native desktop testing remains required
 for Finder/Dock integration, menus, themes, GPU presentation and startup.
 
+The Unix handoff tests send names with newlines, a trailing `\r` and non-UTF-8
+bytes through the real binary, and decode its frames independently of the app.
+Unix transport unit tests (`src/platform/unix.rs`) race a dozen simultaneous
+launches against one stale socket and expect exactly one server, check that
+`cleanup()` leaves a socket it didn't bind, that the fallback directory is
+0700 and the socket 0600, that symlinked, foreign-owned or group/other
+accessible directories are refused, and that stalled, trickling and oversized
+clients neither hang nor block the listener. Tests that change the
+environment re-run the test binary on a single test, so they can't race the
+others.
 The Unix transport has a GUI-free stale-socket replacement test on Linux and
 macOS. The binary test expecting startup to fail without DISPLAY is Linux-only:
 macOS has native windowing and does not use DISPLAY. IPC integration tests use
