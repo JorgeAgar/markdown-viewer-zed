@@ -47,9 +47,10 @@ windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", 
 embed-resource = "3.0"
 
 [dev-dependencies]
-# Golden images for display math (src/graphics/tests.rs). Already compiled
+# Golden images for display math (src/graphics/tests.rs) and an animated GIF
+# (src/viewer/app_tests.rs). Already compiled
 # in through GPUI, with these features; listed so the tests don't rely on it.
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "gif"] }
 # Real font data for the `fallback_font` tests (src/graphics/tests.rs): the
 # KaTeX fonts ratex-svg already embeds, so nothing new is compiled.
 ratex-katex-fonts = "0.1.15"

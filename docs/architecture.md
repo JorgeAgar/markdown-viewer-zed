@@ -12,10 +12,10 @@
 │   ├── tabs.rs        `Tabs<T>`: the tab list and active index (GUI-free, unit-tested)
 │   ├── graphics.rs    Display math and Mermaid → images: background rendering + LRU cache
 │   ├── render.rs      Block model + rows → GPUI elements; link handling
-│   ├── rows.rs        `Rows`: splits large top-level blocks into virtualized list rows (GUI-free, unit-tested)
+│   ├── rows.rs        `Rows`: splits large top-level blocks into virtualized list rows, and finds the scroll row again after a reload (GUI-free, unit-tested)
 │   ├── scroll.rs      Smooth wheel glides, touchpad flings, scrollbar geometry (GUI-free, unit-tested)
 │   ├── http.rs        Lazy HTTP(S) image transport on the blocking pool
-│   ├── links.rs       Link routing (`classify_link`), percent-decoding, anchor lookup (GUI-free)
+│   ├── links.rs       Link routing (`classify_link`), percent-decoding, anchor and footnote lookup (GUI-free)
 │   └── theme.rs       Light and dark palettes
 ├── crates/mdview-core/  The GUI-free core, a separate crate so it can't depend on GPUI
 │   └── src/
@@ -48,7 +48,7 @@ flowchart TD
     render["render.rs<br/>render_row() → AnyElement"]
     rows["rows.rs<br/>Rows::from_document()"]
     scroll["scroll.rs<br/>Motion, thumb(), locate()"]
-    links["links.rs<br/>classify_link() → LinkTarget"]
+    links["links.rs<br/>classify_link() → LinkTarget<br/>heading_place(), footnote_place() → Place"]
     theme["theme.rs<br/>Theme"]
     gpui[("crates/gpui<br/>GPUI (vendored)")]
     cmark[("pulldown-cmark")]
@@ -74,6 +74,8 @@ flowchart TD
     render --> theme
     render --> links
     viewer --> links
+    links --> markdown
+    links --> rows
     http["http.rs<br/>lazy HTTP(S) image transport"]
     main --> http
     http --> gpui
@@ -107,7 +109,9 @@ Rules that keep this structure simple:
 ## Data model
 
 The parser output is a tree of `Block`s. Inline formatting is flattened into
-`RichText`: one `String` plus non-overlapping style spans.
+`RichText`: one `String` plus non-overlapping style spans. Every type of the
+model derives `PartialEq`, `Eq` and `Hash` on its content, so a reload can
+find the same block in the new document.
 
 ```mermaid
 classDiagram
@@ -132,10 +136,20 @@ classDiagram
         checked: Option~bool~
         blocks: Vec~Block~
     }
+    class Image {
+        url: String
+        alt: String
+        link: Option~String~  [![alt](url)](link)
+    }
     class RichText {
         text: String
         spans: Vec~Span~
-        links: Vec~String~
+        links: Vec~Link~
+    }
+    class Link {
+        <<enum>>
+        Url(String)
+        Footnote(label)
     }
     class Span {
         range: Range~usize~
@@ -144,9 +158,11 @@ classDiagram
     }
     Document --> Block
     Block --> ListItem
+    Block --> Image
     Block --> RichText
     ListItem --> Block
     RichText --> Span
+    RichText --> Link
 ```
 
 Top-level blocks are projected into display rows by `rows.rs` (see
@@ -177,9 +193,7 @@ classDiagram
         shown: ShownMap  last image of each math or diagram block
         mtime: Option~SystemTime~
         list: ListState  scroll + measured heights
-        leading_measured: bool  rows above the scroll top are measured
-        last_viewport_width: Option~Pixels~
-        page_up_rest: Option~PageUpRest~  rest of a PageUp split across frames
+        scroll_rest: f32  rest of a key scroll, either way, for later frames
         motion: Motion  wheel glide or touchpad fling in progress
     }
     class Tabs~T~ {
@@ -196,21 +210,32 @@ classDiagram
   the open dialog) handles them in order so the last path ends up active,
   whether it was already open or not (`Viewer::show_path`, used by
   `Viewer::new` and `Viewer::open_paths`).
-  `Viewer::open_paths` skips directories (whereas startup loads every CLI
-  argument, showing an error tab for a directory).
+  Paths delivered after startup skip directories (`viewer::openable`, used by
+  `Viewer::open_paths` and by `deliver_paths` when it recreates a closed
+  window), whereas startup loads every CLI argument, showing an error tab for
+  a directory.
 - Closing a tab keeps the active tab if it's still open. Closing the active
   tab activates its right neighbor, or its left one if it was the last
   (`Tabs::close`). Next/previous tab wrap around.
 - `Tab::replace` swaps in a newly parsed document and keeps the scroll
-  position on the same block, even when earlier blocks grew or shrank
-  (`Rows::remap_row`, see [rendering.md](rendering.md)). Edited math and
-  diagram blocks keep their previous image while they render again
+  position on the same block, found by content: blocks inserted, deleted or
+  resized above it, or edits to the block itself, don't move the reader to
+  another section (`Rows::remap_row`, see [rendering.md](rendering.md)). Edited
+  math and diagram blocks keep their previous image while they render again
   (`Shown::carry_over`, see
   [rendering.md](rendering.md#images-rendered-in-the-background)). Live
-  reload and `Ctrl+R` both use it.
-- The open-file dialog (`Ctrl+O` / `Cmd+O`) starts in the active tab's parent
-  directory, falling back to `last_open_dir` (in-memory only, updated as files
-  are opened) and then the process working directory.
+  reload and `Ctrl+R` both use it. Then `forget_images` drops the document's
+  local images from GPUI's cache so they're read again: all of them for
+  `Ctrl+R`, and those whose on-disk state changed (appeared, vanished, or
+  changed mtime/size) for live reload (see
+  [rendering.md](rendering.md#markdown-images)).
+- The open-file dialog (`Ctrl+O` / `Cmd+O`, `viewer::prompt_open`) starts in
+  the active tab's parent directory, falling back to `last_open_dir`
+  (in-memory only, updated as files are opened) and then the process working
+  directory. The focused viewer handles `Open` and stops it there. When no
+  viewer does (no window, or focus elsewhere), an app-level handler in
+  `serve_paths` shows the same dialog from the working directory and sends
+  the chosen files down the path channel, like IPC.
 
 ## Threads
 
@@ -337,19 +362,39 @@ for benchmarks and debugging.
 
 ## Links
 
-`links::classify_link` decides what clicking a link does (it returns a
+A clickable span of a `RichText` points into its `links`, a list of
+`markdown::Link`s. Clicking a `Link::Footnote(label)` (a footnote
+reference, `[^label]`) scrolls the current tab to that footnote's
+definition, wherever it's nested (`links::footnote_place`, which matches
+labels ignoring case, like pulldown-cmark). For a `Link::Url`,
+`links::classify_link` decides what clicking it does (it returns a
 `LinkTarget`, which `render::open_link` acts on):
 
 | Link | Action |
 | --- | --- |
-| `#anchor` | Scroll the current tab to the heading whose slug matches |
+| `#anchor` | Scroll the current tab to the heading whose slug matches, wherever it is nested |
 | `http(s)://…`, `mailto:` | Open with the system handler (`cx.open_url`) |
 | Relative or absolute `*.md` (with an optional `#anchor`) | Open in a tab (or switch to it), then scroll to the anchor |
 | Any other local file | Open with the system handler (percent-encoded `file://…`) |
 
 Anchor slugs follow GitHub's rules (`markdown::slugify`) and are matched
-case-insensitively (`links::heading_index`). Only top-level headings can be
-anchor targets. The path and the anchor are percent-decoded separately, so
+case-insensitively (`links::heading_place`). A repeated slug gets a numbered
+suffix, as `github-slugger` does: the parser counts every heading in the
+document, at any level or nesting depth, so the first `# Setup` is `#setup`,
+the next `#setup-1`, then `#setup-2`, and a suffix that a heading already
+uses (a literal `# Setup 1`) is skipped. Every slug in a document is
+unique. A bare `#` matches no heading.
+
+Any heading is an anchor target, including one nested in a quote, a list
+item or a footnote, at any depth. `links::heading_place` returns a
+`rows::Place`: the top-level block, plus which list item or quote child
+holds the heading, because `rows.rs` gives each of those its own row.
+`Rows::row_for_place` turns that into the row to scroll to, so a heading in
+the fifth item of a list lands on that item, not on the top of the list.
+Deeper nesting is drawn inside that row. A link to another file's anchor
+(`other.md#inside`) goes through the same lookup once the tab is open.
+Footnote definitions are found the same way, and separately from headings,
+so `[^why]` and a `# Why` heading never shadow each other. The path and the anchor are percent-decoded separately, so
 `a%23b.md` is a file named `a#b.md`. Only `://` and `mailto:` count as
 external; a query string (`b.md?x=1`) stays part of the file name.
 
@@ -380,9 +425,19 @@ with an inaccessible title bar on small desktops.
 GPUI uses Metal and native macOS text rendering. `platform/mac.rs` registers
 LaunchServices file-open events and Dock reopen events before the application
 runs, queueing them on the same foreground channel as IPC. File URLs are
-decoded with the existing URL library. Event delivery reuses the current
-window; if it was closed, it creates the same Viewer again. Closing the last
-window keeps the macOS app running; Quit exits and cleans up its Unix socket.
+decoded with the existing URL library. Event delivery (`deliver_paths`)
+reuses the current window; if it was closed, it creates the same Viewer
+again, skipping directories as `Viewer::open_paths` does. On macOS it also
+calls `cx.activate(true)`, because raising a window doesn't bring the app in
+front of the Terminal or Finder that sent the paths (gated to macOS and tests
+so Linux doesn't log unimplemented activation). Closing the last window keeps
+the macOS app running; Quit exits and cleans up its Unix socket.
+`File → Open…` and `Cmd+O` keep working then: `serve_paths` registers a single
+app-level `Open` handler, which keeps the menu item enabled, picks the starting
+directory from the tracked viewer if open (else the working directory), drops
+empty or directory-only results, and feeds chosen files into the same channel
+so the one tracked window handle is reused—or recreated even if the window was
+closed while the dialog was up.
 Event-registration hooks delegate to GPUI and let headless tests
 exercise event delivery. Shared `viewer_window_options` preserves the native
 window contract across initial opens and reopens. Command shortcuts and native
@@ -393,8 +448,12 @@ Helvetica Neue and Menlo are available as native font fallbacks.
 flowchart LR
     finder["Finder: file URLs"] --> events["Decode paths and queue event"]
     dock["Dock: reopen"] --> events
+    menu["File → Open… / Cmd+O"] --> dialog["Open dialog"]
+    dialog -->|chosen files| events
     events --> foreground["Foreground event handler"]
     foreground --> exists{"Window exists?"}
-    exists -->|yes| reuse["Open tabs and activate"]
+    exists -->|yes| reuse["Open tabs"]
     exists -->|no| recreate["Create Viewer with requested files"]
+    reuse --> activate["Activate the app"]
+    recreate --> activate
 ```

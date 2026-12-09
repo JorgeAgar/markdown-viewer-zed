@@ -33,15 +33,29 @@ small recursive-descent parser (`struct P`):
 - Task-list markers are lifted onto `ListItem::checked`. That works for tight
   items (`Item, TaskListMarker`) and loose items
   (`Item, Paragraph, TaskListMarker`).
-- A paragraph made only of images becomes `Block::Images`. In any other
-  paragraph, an image appears inline as `[alt]` and links to the image.
+- A paragraph made only of images (and whitespace) becomes `Block::Images`.
+  Any other visible content, such as text, a text link or a footnote
+  reference, keeps it a paragraph, so nothing is dropped. There, an image
+  appears inline as `[alt]` and links to the image. An image inside a link
+  (`[![CI](badge.svg)](https://ci.example.com)`) still counts as an image, and
+  keeps the link's destination in `Image::link`.
+- A footnote reference (`[^note]`) appears as `[note]` and gets its own
+  `Link::Footnote(label)` entry in `RichText::links`, even inside another
+  link (whose text carries on with the outer URL after it). URLs are
+  `Link::Url`, so a footnote can't be mistaken for a `#heading` anchor.
+  pulldown-cmark only emits references that have a definition; any other
+  `[^label]` stays text.
 - HTML blocks and front matter (YAML `---` or TOML `+++`) are skipped.
 - Fenced code blocks are highlighted here, once, by `highlight::highlight`
   (see [Syntax highlighting](#syntax-highlighting)).
 - Inline math (`$…$`) is converted to Unicode text by `latex::to_unicode`
   and pushed into the `RichText`, with variables in italics. Display math
   (`$$…$$`) splits its paragraph: the text before and after become
-  paragraphs, and the formula becomes a `Block::Math`. A ```` ```math ````
+  paragraphs, and the formula becomes a `Block::Math`. Bold, italic,
+  strikethrough and a link that are open across the formula carry on after
+  it (`struct Open`), so in `**a $$x$$ b**` the `b` is still bold, and the
+  link is registered again in the next `RichText`'s own `links`. Link
+  entries that no span uses are dropped. A ```` ```math ````
   code block becomes a `Block::Math` too. See [Math](#math).
 - A ```` ```mermaid ```` code block becomes a `Block::Mermaid`. See
   [Mermaid diagrams](#mermaid-diagrams).
@@ -70,21 +84,37 @@ Each `Tab` builds a `rows::Rows` projection from `Document::blocks` and owns a
   - `Block::Quote` with multiple child blocks becomes an optional callout title
     row plus one row per child block, keeping a continuous left border.
   - All other top-level blocks stay a single row.
-- `Rows` keeps a `block_start` index so `#anchor` jumps (`links::heading_index`)
-  still resolve to the heading's list row in O(1).
+- `Rows` keeps a `block_start` index so `#anchor` jumps resolve to the
+  heading's list row in O(1). `links::heading_place` finds the heading at any
+  nesting depth and says which list item or quote child holds it;
+  `Rows::row_for_place` maps that to the item's or child's own row.
 - The list measures rows lazily and caches their heights. `800px` of overdraw
   keeps rows just outside the viewport ready, so scrolling stays smooth.
 - Unmeasured rows count as 0 px, so a pixel scroll that crosses them skips
   them. `Bottom` (`G`/`End`) therefore scrolls past the last row and lets
-  GPUI fill the viewport upward, instead of `scroll_to_reveal_item`.
-- `Tab::leading_measured` records whether every row above the scroll top is
-  measured. It turns false after `Bottom`, an anchor jump, a reload or a width
-  change while scrolled down (GPUI drops cached heights on a width change), and
-  true again at row 0 or after `Top`. While it's false, PageUp still moves a
-  full page, but in steps of at most `LIST_OVERDRAW - 40` px, one per frame
-  (`PageUpRest`): each frame measures the overdraw above the new scroll top
-  before the next step crosses it. Any other scroll, jump or reload drops the
-  rest of the page.
+  GPUI fill the viewport upward with the rows' real heights
+  (`Tab::scroll_to_end`), instead of `scroll_to_reveal_item`.
+- Pixel scrolls only cross measured rows. `Tab::room` is how far the list
+  can scroll each way from the scroll top before an unmeasured row: the run
+  of measured rows around it (`scroll::measured_run`), keeping the viewport
+  inside them going down. That holds wherever the measured rows are: after
+  visiting the top and jumping to `Bottom`, the rows in between stay
+  unmeasured, and a scroll up stops at that gap until the next frame has
+  measured its overdraw above. While the row at the scroll top has no height
+  at all (`Tab::unmeasured`: right after a reload, a width change or a jump
+  to rows no frame has laid out yet), nothing scrolls by pixels until the
+  next frame.
+- Key scrolls (arrows, `j`/`k`, PageUp/PageDown, Space) go through
+  `Tab::scroll_keys`: as far as `Tab::room` allows at once, and the rest
+  (`Tab::scroll_rest`, either way) at the start of each later frame
+  (`Tab::continue_scroll`), each crossing only rows the frame before
+  measured. Within measured rows a page goes in one step; right after
+  opening, a reload, a resize or a jump, it waits for the first layout, and
+  a page longer than the measured rows (a tall window, or keys repeating
+  faster than frames) takes a frame per `LIST_OVERDRAW` or so. Keys pressed
+  before the rest is done add to it. What would go past the top or bottom
+  of the document is dropped, and any other scroll, jump or reload drops
+  the rest.
 - The mouse wheel and touchpad go through `Viewer::wheel`, not GPUI's list
   (`List::without_scroll_wheel`), into the tab's `scroll::Motion`:
   - A wheel step (`ScrollDelta::Lines`, 20 px per line) glides there with a
@@ -92,11 +122,13 @@ Each `Tab` builds a `rows::Rows` projection from `Document::blocks` and owns a
     a step down and one up return exactly to the start (as on main). What's
     left of a glide is first limited to the room to the edges
     (`Tab::limit_motion`), so an unreachable destination past an edge can't
-    absorb a step back.
+    absorb a step back. That includes the rest a capped frame carried over,
+    also once the glide's time is up; what's kept of the glide is scaled
+    down, so it never turns back, and `Motion::direction` is the way of what's
+    left, not of where the glide started.
   - A touchpad (`ScrollDelta::Pixels`) scrolls 1:1, within the measured
-    rows like GPUI's own handler (`Tab::scroll_measured`), and not at all
-    right after a reset, before any row has a height. A sideways delta (a
-    code block's) leaves a wheel glide or a split PageUp going. When the fingers lift
+    rows like GPUI's own handler (`Tab::scroll_measured`). A sideways delta (a
+    code block's) leaves a wheel glide or a key scroll's rest going. When the fingers lift
     (`TouchPhase::Ended`, which the GPUI fork sends on Wayland's `axis_stop`),
     the speed of the last 100 ms flings on, slowing down exponentially
     (τ = 350 ms). macOS sends its own momentum events, so there's no fling
@@ -105,21 +137,61 @@ Each `Tab` builds a `rows::Rows` projection from `Document::blocks` and owns a
     and asks for the next frame while motion goes on. It stops at the top or
     bottom, on a click in the document, on any key scroll or jump, on a
     reload, and when the tab isn't active. A frame moves at most
-    `LIST_OVERDRAW - 40` px either way, like a split PageUp: the last frame
-    measured that far past both edges, and a longer step could skip
-    unmeasured (0 px) rows. Right after a reset (resize, reload) the motion
-    waits a frame for the rows' heights.
+    `LIST_OVERDRAW - 40` px either way (the last frame measured that far past
+    both edges), and never past the measured rows around the scroll top; the
+    rest waits for the next frame. "At the top or bottom" means no room left
+    that way, with only measured rows up to the document's edge
+    (`scroll::Room::at_edge`).
 - The scrollbar (`Viewer::render_scrollbar`) is an overlay at the right edge,
   shown when the document doesn't fit. GPUI only knows the heights of
   measured rows, so `Tab::extent` counts each unmeasured row as the average
   measured one (`ListState::measured_before`, added in the fork). Dragging the
   thumb freezes that estimate for the drag and jumps to the row at the
-  matching position (`scroll::locate`). A drag ends if its tab stops being
+  matching position (`scroll::locate`). At either end of the track (within
+  0.5 px, `scroll::thumb_end`) it goes to the top or the end of the document
+  instead, like `Top` and `End` (`Tab::scroll_to_top`, `Tab::scroll_to_end`):
+  the estimate falls short when the last rows are taller than the average,
+  and would leave them offscreen. A drag ends if its tab stops being
   the active one, even if it comes back. A click on the track glides one page toward it.
-- When a file is reloaded, `Tab::replace` remaps the top visible row through
-  `(block_ix, offset_within_block)` before calling `ListState::reset` (resetting
-  `offset_in_item` to 0 when the target row was clamped or shrank), so growing
-  or shrinking an earlier or current block keeps the reader on a visible block.
+- When a file is reloaded, `Tab::replace` remaps the top visible row
+  (`Rows::remap_row`) before calling `ListState::reset`, so the reader stays
+  on the block they were reading:
+  - The row's top-level block is found in the new document by content, not
+    by index (`rows::find_moved`), so blocks inserted or deleted above it
+    don't move the reader to another section. It's linear: the unchanged
+    prefix and suffix are compared, and only the blocks between them are
+    hashed (`Block` derives `Hash` and `Eq`). There, blocks that occur once
+    in both versions are anchors. A repeated block (`### Added` in every
+    release of a changelog) is looked for between the nearest anchors around
+    it, nearest to where it would be. A block that isn't found there was
+    edited, and the row stays on what stands in its place; one with nothing
+    left between the anchors was removed, and the row moves to what followed.
+
+    ```mermaid
+    flowchart TD
+        A["old block ix"] --> B{"in the common<br/>prefix or suffix?"}
+        B -->|yes| S["same block, shifted"]
+        B -->|no| C{"unique in both<br/>changed parts?"}
+        C -->|yes| S
+        C -->|no| D["window between the nearest<br/>anchors before and after"]
+        D --> E{"a copy in the window?"}
+        E -->|yes| S2["the copy nearest the guess"]
+        E -->|no, window not empty| ED["edited: the block at the guess"]
+        E -->|no, window empty| R["removed: what followed it"]
+    ```
+
+  - Inside a table, list or multi-block quote that was edited, the same
+    matching runs over its body rows, items or child blocks, so a list item
+    added above keeps the reader on the same item. Code chunks keep their
+    index.
+  - `offset_in_item` is reset to 0 when the row was removed, clamped (the
+    block has fewer rows), changed kind, or is a code chunk that lost lines.
+    Otherwise it's kept, also for an edited block: fixing a typo in a tall
+    paragraph leaves the reader where they were. Whether a kept offset still
+    fits is only known once the row is laid out, so the GPUI fork's list
+    checks it then: an offset at or past the end of the scroll-top row
+    starts the row at the top of the viewport instead of drawing it above
+    (a paragraph cut from 50 lines to one stays in view).
 
 ## 3. Elements (`src/render.rs`)
 
@@ -143,7 +215,10 @@ GPUI's `HighlightStyle` can't change the font family, and inline code needs
 the monospace font. So `rich_text()` builds explicit `TextRun`s instead (each
 run has its own `Font`, color, background, underline and strikethrough), then
 calls `StyledText::with_runs`. If the text contains links, it's wrapped in
-`InteractiveText` with one clickable range per link span.
+`InteractiveText` with one clickable range per link span. A click goes to
+`render::follow_link`: a `Link::Url` is routed by `open_link` (see
+[Links](architecture.md#links)), a `Link::Footnote` calls
+`Viewer::scroll_to_footnote`.
 
 `InteractiveText` needs an `ElementId` that's unique within the row.
 `IdGen(ix * 100_000)` generates them: row `ix` gets ids starting at
@@ -171,13 +246,37 @@ uncolored.
 
 ### Markdown images
 
-Standalone local images resolve relative to the document folder. HTTP(S)
+Standalone local images resolve relative to the document folder, without a
+`#fragment` or `?query` (so `logo.png#gh-dark-mode-only` loads `logo.png`,
+while an escaped `a%23b.png` loads `a#b.png`). URI schemes are matched
+case-insensitively (`HTTPS://`, `DATA:`). HTTP(S)
 images use GPUI's asynchronous image loader and asset cache. `http.rs` adapts
 GPUI's existing reqwest dependency, with TLS verification, redirects (up to
 10 hops), and a 30-second timeout. Client creation and downloads run on smol's
 blocking pool only when requested; startup never waits for the network.
-Images scale down to fit the column and show alt text on failure. Other URI
-schemes remain links. Images mixed into a text paragraph remain alt-text links.
+Images scale down to fit the column and show alt text on failure. Animated
+GIFs and WebPs play: GPUI only keeps an image's current frame for an `img`
+with an `ElementId`, so each image gets one from the row's `IdGen`. A linked
+image (`Image::link`, such as a CI badge) is clickable and follows its link
+through `open_link`, like a text link. Other URI schemes remain links: to the
+link around them if there is one, or else to the image's own URL. Images mixed
+into a text paragraph remain alt-text links.
+
+GPUI caches images by path for the whole app, failed loads included, so a
+reload removes local ones from that cache (`forget_images` in `viewer.rs`,
+over every image of the old and new document, found by
+`render::local_images` in lists, quotes and footnotes too) and frees their
+GPU textures; the next frame reads them from disk again:
+
+- `Ctrl+R` / `F5` forgets every local image of the document, so a missing
+  image that was created since, or one replaced at the same path, shows up.
+- Live reload compares each local image's on-disk state (existence, mtime, and
+  byte length) against what the tab saw on its previous load, forgetting only
+  images that changed, appeared, or disappeared so unchanged images don't blink
+  on every save. An image replaced in place with identical mtime and byte length
+  still needs `Ctrl+R`.
+
+Remote images stay cached.
 
 ### Math
 

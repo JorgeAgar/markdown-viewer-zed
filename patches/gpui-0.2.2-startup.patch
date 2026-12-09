@@ -1,3 +1,54 @@
+diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/app/test_context.rs gpui-0.2.2-mdview/src/app/test_context.rs
+--- gpui-0.2.2/src/app/test_context.rs
++++ gpui-0.2.2-mdview/src/app/test_context.rs
+@@ -292,6 +292,25 @@
+     }
+ 
+     /// Simulates reading from the platform clipboard.
++    // mdview: test hooks for `prompt_for_paths` and `activate`.
++    /// How many open-file prompts (`prompt_for_paths`) are still unanswered.
++    pub fn pending_paths_prompts(&self) -> usize {
++        self.test_platform.pending_paths_prompts()
++    }
++
++    /// Simulates choosing files in the oldest pending open-file prompt.
++    pub fn simulate_paths_selection(
++        &self,
++        select_paths: impl FnOnce(&crate::PathPromptOptions) -> Option<Vec<std::path::PathBuf>>,
++    ) {
++        self.test_platform.simulate_paths_selection(select_paths);
++    }
++
++    /// The `ignoring_other_apps` argument of every `App::activate` call so far.
++    pub fn activations(&self) -> Vec<bool> {
++        self.test_platform.activations.borrow().clone()
++    }
++
+     /// This will return the most recent value from `write_to_clipboard`.
+     pub fn read_from_clipboard(&self) -> Option<ClipboardItem> {
+         self.test_platform.read_from_clipboard()
+diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/app.rs gpui-0.2.2-mdview/src/app.rs
+--- gpui-0.2.2/src/app.rs
++++ gpui-0.2.2-mdview/src/app.rs
+@@ -2000,6 +2000,18 @@
+         self.loading_assets.remove(&asset_id);
+     }
+ 
++    /// mdview: Remove an asset from GPUI's cache, like [`Self::remove_asset`],
++    /// and return it if it had finished loading, so the caller can free what
++    /// it holds (an image's texture, with [`Self::drop_image`]). Unlike
++    /// [`Self::fetch_asset`], never starts loading it.
++    pub fn take_asset<A: Asset>(&mut self, source: &A::Source) -> Option<A::Output> {
++        let asset_id = (TypeId::of::<A>(), hash(source));
++        let task = self.loading_assets.remove(&asset_id)?;
++        task.downcast::<Shared<Task<A::Output>>>()
++            .ok()?
++            .now_or_never()
++    }
++
+     /// Asynchronously load an asset, if the asset hasn't finished loading this will return None.
+     ///
+     /// Note that the multiple calls to this method will only result in one `Asset::load` call at a
 diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/elements/list.rs gpui-0.2.2-mdview/src/elements/list.rs
 --- gpui-0.2.2/src/elements/list.rs
 +++ gpui-0.2.2-mdview/src/elements/list.rs
@@ -28,7 +79,19 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/eleme
      /// Set the sizing behavior for the list.
      pub fn with_sizing_behavior(mut self, behavior: ListSizingBehavior) -> Self {
          self.sizing_behavior = behavior;
-@@ -473,6 +483,30 @@
+@@ -375,7 +385,10 @@
+             let bottom = cursor.start().height + padding.top;
+             let goal_top = px(0.).max(bottom - height + padding.bottom);
+ 
+-            cursor.seek(&Height(goal_top), Bias::Left);
++            // mdview: Bias::Right normalizes exact row boundaries to the next
++            // item at offset 0 rather than the previous item at offset == height,
++            // matching `StateInner::scroll` and the stale-offset clamp below.
++            cursor.seek(&Height(goal_top), Bias::Right);
+             let start_ix = cursor.start().count;
+             let start_item_top = cursor.start().height;
+ 
+@@ -473,6 +486,30 @@
      pub fn viewport_bounds(&self) -> Bounds<Pixels> {
          self.0.borrow().last_layout_bounds.unwrap_or_default()
      }
@@ -59,7 +122,25 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/eleme
  }
  
  impl StateInner {
-@@ -1078,6 +1112,10 @@
+@@ -657,6 +694,17 @@
+             }
+ 
+             let size = size.unwrap();
++            // mdview: an offset past the end of the item at the scroll top
++            // (kept from before a reset, or from before the item shrank)
++            // would draw it above the viewport while it's still the scroll
++            // top. Start at the item's top instead.
++            if ix == 0
++                && scroll_top.offset_in_item > px(0.)
++                && scroll_top.offset_in_item >= size.height
++            {
++                scroll_top.offset_in_item = px(0.);
++                self.logical_scroll_top = Some(scroll_top);
++            }
+             rendered_height += size.height;
+             max_item_width = max_item_width.max(size.width);
+             measured_items.push_back(ListItem::Measured {
+@@ -1078,6 +1126,10 @@
          let scroll_top = prepaint.layout.scroll_top;
          let hitbox_id = prepaint.hitbox.id;
          let mut accumulated_scroll_delta = ScrollDelta::default();
@@ -610,6 +691,97 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
          }: WindowParams,
          executor: ForegroundExecutor,
          renderer_context: renderer::Context,
+diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platform/test/platform.rs gpui-0.2.2-mdview/src/platform/test/platform.rs
+--- gpui-0.2.2/src/platform/test/platform.rs
++++ gpui-0.2.2-mdview/src/platform/test/platform.rs
+@@ -33,6 +33,8 @@
+     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+     current_primary_item: Mutex<Option<ClipboardItem>>,
+     pub(crate) prompts: RefCell<TestPrompts>,
++    // mdview: record `activate` calls so tests can check the app comes forward.
++    pub(crate) activations: RefCell<Vec<bool>>,
+     screen_capture_sources: RefCell<Vec<TestScreenCaptureSource>>,
+     pub opened_url: RefCell<Option<String>>,
+     pub text_system: Arc<dyn PlatformTextSystem>,
+@@ -88,6 +90,11 @@
+ pub(crate) struct TestPrompts {
+     multiple_choice: VecDeque<TestPrompt>,
+     new_path: VecDeque<(PathBuf, oneshot::Sender<Result<Option<PathBuf>>>)>,
++    // mdview: open-file prompts, answered with `simulate_paths_selection`.
++    paths: VecDeque<(
++        crate::PathPromptOptions,
++        oneshot::Sender<Result<Option<Vec<PathBuf>>>>,
++    )>,
+ }
+ 
+ impl TestPlatform {
+@@ -108,6 +115,7 @@
+             background_executor: executor,
+             foreground_executor,
+             prompts: Default::default(),
++            activations: Default::default(),
+             screen_capture_sources: Default::default(),
+             active_cursor: Default::default(),
+             active_display: Rc::new(TestDisplay::new()),
+@@ -137,6 +145,27 @@
+         tx.send(Ok(select_path(&path))).ok();
+     }
+ 
++    // mdview: answer the oldest pending `prompt_for_paths`, like
++    // `simulate_new_path_selection` does for `prompt_for_new_path`.
++    pub(crate) fn simulate_paths_selection(
++        &self,
++        select_paths: impl FnOnce(&crate::PathPromptOptions) -> Option<Vec<PathBuf>>,
++    ) {
++        let (options, tx) = self
++            .prompts
++            .borrow_mut()
++            .paths
++            .pop_front()
++            .expect("no pending paths prompt");
++        self.background_executor().set_waiting_hint(None);
++        tx.send(Ok(select_paths(&options))).ok();
++    }
++
++    // mdview: how many `prompt_for_paths` calls are still unanswered.
++    pub(crate) fn pending_paths_prompts(&self) -> usize {
++        self.prompts.borrow().paths.len()
++    }
++
+     #[track_caller]
+     pub(crate) fn simulate_prompt_answer(&self, response: &str) {
+         let prompt = self
+@@ -254,8 +283,9 @@
+         //
+     }
+ 
+-    fn activate(&self, _ignoring_other_apps: bool) {
+-        //
++    fn activate(&self, ignoring_other_apps: bool) {
++        // mdview: record the call instead of ignoring it.
++        self.activations.borrow_mut().push(ignoring_other_apps);
+     }
+ 
+     fn hide(&self) {
+@@ -331,11 +361,16 @@
+         unimplemented!()
+     }
+ 
++    // mdview: queue the prompt instead of panicking, so tests can answer it.
+     fn prompt_for_paths(
+         &self,
+-        _options: crate::PathPromptOptions,
++        options: crate::PathPromptOptions,
+     ) -> oneshot::Receiver<Result<Option<Vec<std::path::PathBuf>>>> {
+-        unimplemented!()
++        let (tx, rx) = oneshot::channel();
++        self.background_executor()
++            .set_waiting_hint(Some(format!("PROMPT FOR PATHS: {:?}", options)));
++        self.prompts.borrow_mut().paths.push_back((options, tx));
++        rx
+     }
+ 
+     fn prompt_for_new_path(
 diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platform/windows/platform.rs gpui-0.2.2-mdview/src/platform/windows/platform.rs
 --- gpui-0.2.2/src/platform/windows/platform.rs
 +++ gpui-0.2.2-mdview/src/platform/windows/platform.rs

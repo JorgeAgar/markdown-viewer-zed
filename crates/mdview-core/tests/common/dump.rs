@@ -8,6 +8,9 @@
 //! heading h2 #slug
 //!   "Some ⟦B|bold⟧ text with a ⟦L0|link⟧"
 //!   link 0: https://example.com
+//! paragraph
+//!   "See ⟦L0|[note]⟧"
+//!   link 0 → footnote [^note]
 //! code rust
 //!   |⟦kw|fn⟧ ⟦fn|main⟧() {}
 //! ```
@@ -27,7 +30,7 @@ use std::fmt::Write;
 
 use mdview_core::{
     highlight::{Highlight, Tok},
-    markdown::{Align, BOLD, Block, CODE, Document, ITALIC, LINK, RichText, STRIKE},
+    markdown::{Align, BOLD, Block, CODE, Document, ITALIC, LINK, Link, RichText, STRIKE},
 };
 
 pub fn document(doc: &Document) -> String {
@@ -62,11 +65,11 @@ fn block(out: &mut String, b: &Block, d: usize) {
         Block::Images(images) => {
             line(out, d, "images");
             for i in images {
-                line(
-                    out,
-                    d + 1,
-                    &format!("image {} alt=\"{}\"", i.url, escape(&i.alt)),
-                );
+                let mut l = format!("image {} alt=\"{}\"", i.url, escape(&i.alt));
+                if let Some(link) = &i.link {
+                    l.push_str(&format!(" link={link}"));
+                }
+                line(out, d + 1, &l);
             }
         }
         Block::Code {
@@ -154,7 +157,10 @@ fn block(out: &mut String, b: &Block, d: usize) {
 pub fn rich(out: &mut String, rt: &RichText, d: usize) {
     line(out, d, &format!("\"{}\"", styled(rt)));
     for (i, l) in rt.links.iter().enumerate() {
-        line(out, d, &format!("link {i}: {l}"));
+        match l {
+            Link::Url(url) => line(out, d, &format!("link {i}: {url}")),
+            Link::Footnote(label) => line(out, d, &format!("link {i} → footnote [^{label}]")),
+        }
     }
 }
 
