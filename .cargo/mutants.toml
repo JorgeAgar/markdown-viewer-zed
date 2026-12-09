@@ -158,10 +158,10 @@ exclude_re = [
 
     # Window listeners run once per phase; handling a move or release in the
     # capture phase instead of the bubble phase does the same once.
-    '''^src/viewer\.rs:813:30: replace == with != in Viewer::track_thumb_drag$''',
-    '''^src/viewer\.rs:830:30: replace == with != in Viewer::track_thumb_drag$''',
+    '''^src/viewer\.rs:819:30: replace == with != in Viewer::track_thumb_drag$''',
+    '''^src/viewer\.rs:836:30: replace == with != in Viewer::track_thumb_drag$''',
 
     # A click exactly on the thumb's top edge hits the thumb, which stops the
     # event before the track sees it.
-    '''^src/viewer\.rs:880:44: replace < with <= in Viewer::render_scrollbar$''',
+    '''^src/viewer\.rs:886:44: replace < with <= in Viewer::render_scrollbar$''',
 ]

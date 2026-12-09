@@ -16,6 +16,7 @@ use gpui::{
 };
 
 use crate::{
+    graphics::ShownMap,
     links,
     markdown::{self, Block, Document},
     render::{self, CodeScrollMap, RenderCx},
@@ -142,6 +143,9 @@ struct Tab {
     doc: Arc<Document>,
     rows: Arc<Rows>,
     code_scroll: CodeScrollMap,
+    /// The image each math and diagram block showed last, kept on screen
+    /// while an edited one renders again.
+    shown: ShownMap,
     mtime: Option<SystemTime>,
     /// File state (`(mtime, byte_len)`, or `None` when missing) of each local
     /// image when `doc` was last loaded, so live reload only evicts images
@@ -175,6 +179,7 @@ impl Tab {
             doc: Arc::new(doc),
             rows,
             code_scroll: CodeScrollMap::default(),
+            shown: ShownMap::default(),
             mtime,
             image_stamps,
             list,
@@ -370,6 +375,7 @@ impl Tab {
         // A glide would move before the new rows are laid out (all 0 px).
         self.motion.stop();
         self.code_scroll.borrow_mut().clear();
+        self.shown.borrow_mut().carry_over(&self.doc, &doc);
         self.doc_id = next_id();
         self.rows = rows;
         self.mtime = mtime;
@@ -1080,6 +1086,7 @@ impl Render for Viewer {
                     base_dir: tab.base_dir.clone(),
                     viewer: cx.weak_entity(),
                     code_scroll: tab.code_scroll.clone(),
+                    shown: tab.shown.clone(),
                 };
                 let doc = tab.doc.clone();
                 let rows = tab.rows.clone();

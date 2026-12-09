@@ -902,3 +902,836 @@ fn aspect_ratio_of_bad_sizes_is_none() {
         assert_eq!(aspect_ratio(size(px(w), px(h))), None, "{w}×{h}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Fallback fonts for diagram labels.
+
+use usvg::fontdb::{Database, FaceInfo, ID, Language, Source, Stretch, Style, Weight};
+
+/// A face backed by one of the KaTeX fonts (for its glyphs), described with
+/// the given family, style, weight and pitch, so each test controls exactly
+/// what `fallback_font` ranks.
+fn face(db: &mut Database, data: &str, family: &str, style: Style, weight: u16, mono: bool) -> ID {
+    let bytes = ratex_katex_fonts::ttf_bytes(&format!("KaTeX_{data}.ttf"))
+        .unwrap()
+        .into_owned();
+    db.push_face_info(FaceInfo {
+        id: ID::dummy(),
+        source: Source::Binary(Arc::new(bytes)),
+        index: 0,
+        families: vec![(family.into(), Language::English_UnitedStates)],
+        post_script_name: family.replace(' ', ""),
+        style,
+        weight: Weight(weight),
+        stretch: Stretch::Normal,
+        monospaced: mono,
+    })
+}
+
+fn fallback(db: Database, c: char, base: ID) -> Option<ID> {
+    fallback_font(c, &[base], &mut Arc::new(db))
+}
+
+// What the KaTeX fonts used below cover.
+const ARROW: char = '→'; // Main-Regular and AMS-Regular, no italic face
+const CHECK: char = '✓'; // AMS-Regular only
+const BANG: char = '!'; // Main-*, Typewriter; not AMS-Regular
+
+#[test]
+fn katex_fonts_cover_what_the_fallback_tests_assume() {
+    let has = |file: &str, c: char| {
+        let data = ratex_katex_fonts::ttf_bytes(&format!("KaTeX_{file}.ttf")).unwrap();
+        ttf_parser::Face::parse(&data, 0)
+            .unwrap()
+            .glyph_index(c)
+            .is_some()
+    };
+    for (file, arrow, check, bang) in [
+        ("Main-Italic", false, false, true),
+        ("Main-Regular", true, false, true),
+        ("AMS-Regular", true, true, false),
+        ("Typewriter-Regular", false, false, true),
+    ] {
+        assert_eq!(has(file, ARROW), arrow, "{file} {ARROW}");
+        assert_eq!(has(file, CHECK), check, "{file} {CHECK}");
+        assert_eq!(has(file, BANG), bang, "{file} {BANG}");
+    }
+}
+
+/// Issue #55: symbol, emoji and CJK fonts are mostly upright only, so an
+/// italic label found no fallback at all and drew a missing glyph box.
+#[test]
+fn fallback_for_italic_text_takes_an_upright_face_when_no_italic_one_has_it() {
+    let mut db = Database::new();
+    let base = face(
+        &mut db,
+        "Main-Italic",
+        "Test Sans",
+        Style::Italic,
+        400,
+        false,
+    );
+    face(
+        &mut db,
+        "Main-Italic",
+        "Other Serif",
+        Style::Italic,
+        400,
+        false,
+    );
+    let symbols = face(
+        &mut db,
+        "AMS-Regular",
+        "Test Sans Symbols",
+        Style::Normal,
+        400,
+        false,
+    );
+    assert_eq!(fallback(db, CHECK, base), Some(symbols));
+
+    for style in [Style::Italic, Style::Oblique] {
+        let mut db = Database::new();
+        let base = face(&mut db, "Main-Italic", "Test Sans", style, 400, false);
+        let upright = face(
+            &mut db,
+            "Main-Regular",
+            "Other Sans",
+            Style::Normal,
+            400,
+            false,
+        );
+        assert_eq!(fallback(db, ARROW, base), Some(upright), "{style:?}");
+    }
+}
+
+#[test]
+fn fallback_prefers_the_label_style_when_several_faces_have_it() {
+    // The matching face comes last: a tie would pick the first one.
+    for style in [Style::Italic, Style::Oblique, Style::Normal] {
+        let mut db = Database::new();
+        let base = face(&mut db, "AMS-Regular", "Test Sans", style, 400, false);
+        let mut others = Vec::new();
+        for s in [Style::Normal, Style::Italic, Style::Oblique] {
+            if s != style {
+                others.push(face(&mut db, "Main-Regular", "Other", s, 400, false));
+            }
+        }
+        let same = face(&mut db, "Main-Regular", "Other", style, 400, false);
+        assert_eq!(fallback(db, BANG, base), Some(same), "{style:?}");
+    }
+
+    // Italic and oblique are closer to each other than to upright.
+    for (label, slanted) in [
+        (Style::Italic, Style::Oblique),
+        (Style::Oblique, Style::Italic),
+    ] {
+        let mut db = Database::new();
+        let base = face(&mut db, "AMS-Regular", "Test Sans", label, 400, false);
+        face(&mut db, "Main-Regular", "Other", Style::Normal, 400, false);
+        let close = face(&mut db, "Main-Regular", "Other", slanted, 400, false);
+        assert_eq!(fallback(db, BANG, base), Some(close), "{label:?}");
+    }
+}
+
+#[test]
+fn fallback_ranks_monospace_first_then_style_then_family_group() {
+    // A proportional upright face beats a monospace italic one.
+    let mut db = Database::new();
+    let base = face(
+        &mut db,
+        "AMS-Regular",
+        "Test Sans",
+        Style::Italic,
+        400,
+        false,
+    );
+    let upright = face(&mut db, "Main-Regular", "Other", Style::Normal, 400, false);
+    face(
+        &mut db,
+        "Typewriter-Regular",
+        "Other",
+        Style::Italic,
+        400,
+        true,
+    );
+    face(
+        &mut db,
+        "Typewriter-Regular",
+        "Other Mono",
+        Style::Italic,
+        400,
+        false,
+    );
+    assert_eq!(fallback(db, BANG, base), Some(upright));
+
+    // An italic face of another family group beats an upright one of the
+    // label's group.
+    let mut db = Database::new();
+    let base = face(
+        &mut db,
+        "AMS-Regular",
+        "Test Sans",
+        Style::Italic,
+        400,
+        false,
+    );
+    face(
+        &mut db,
+        "Main-Regular",
+        "Test Serif",
+        Style::Normal,
+        400,
+        false,
+    );
+    let italic = face(&mut db, "Main-Regular", "Other", Style::Italic, 400, false);
+    assert_eq!(fallback(db, BANG, base), Some(italic));
+}
+
+#[test]
+fn fallback_then_prefers_the_family_group_symbols_and_weight() {
+    let pick = |faces: &[(&str, &str, u16)], c: char| {
+        let mut db = Database::new();
+        let base = face(
+            &mut db,
+            "Main-Italic",
+            "Test Sans",
+            Style::Italic,
+            400,
+            false,
+        );
+        let ids: Vec<ID> = faces
+            .iter()
+            .map(|(data, family, weight)| {
+                face(&mut db, data, family, Style::Italic, *weight, false)
+            })
+            .collect();
+        let got = fallback(db, c, base)?;
+        ids.iter().position(|id| *id == got)
+    };
+    // The same family group.
+    assert_eq!(
+        pick(
+            &[
+                ("AMS-Regular", "Other", 400),
+                ("AMS-Regular", "Test Serif", 400)
+            ],
+            CHECK
+        ),
+        Some(1)
+    );
+    // A symbols face.
+    assert_eq!(
+        pick(
+            &[
+                ("AMS-Regular", "Other", 400),
+                ("AMS-Regular", "Other Symbols", 400)
+            ],
+            CHECK
+        ),
+        Some(1)
+    );
+    // The closest weight, lighter or heavier.
+    assert_eq!(
+        pick(
+            &[("AMS-Regular", "Other", 700), ("AMS-Regular", "Other", 300)],
+            CHECK
+        ),
+        Some(1)
+    );
+    assert_eq!(
+        pick(
+            &[("AMS-Regular", "Other", 100), ("AMS-Regular", "Other", 500)],
+            CHECK
+        ),
+        Some(1)
+    );
+    // Only faces that have the character, never the label's own.
+    assert_eq!(
+        pick(
+            &[
+                ("Main-Regular", "Test Sans", 400),
+                ("AMS-Regular", "Other", 900)
+            ],
+            CHECK
+        ),
+        Some(1)
+    );
+    assert_eq!(pick(&[("Typewriter-Regular", "Other", 400)], CHECK), None);
+}
+
+#[test]
+fn fallback_skips_excluded_faces_and_needs_a_base() {
+    let mut db = Database::new();
+    let base = face(
+        &mut db,
+        "Main-Italic",
+        "Test Sans",
+        Style::Italic,
+        400,
+        false,
+    );
+    let tried = face(
+        &mut db,
+        "AMS-Regular",
+        "Test Sans Symbols",
+        Style::Normal,
+        400,
+        false,
+    );
+    let other = face(&mut db, "AMS-Regular", "Other", Style::Normal, 400, false);
+    let mut db = Arc::new(db);
+    assert_eq!(fallback_font(CHECK, &[base, tried], &mut db), Some(other));
+    assert_eq!(fallback_font(CHECK, &[base, tried, other], &mut db), None);
+    assert_eq!(fallback_font(CHECK, &[], &mut db), None);
+}
+
+#[test]
+fn fallback_avoids_mismatched_style_latin_takeover_and_preserves_italics_end_to_end() {
+    // When an upright symbol face (lacking Latin) and an upright full-Latin
+    // face in the same family both have `→`, prefer the symbol face so usvg
+    // only replaces `→` and keeps the italic base face for the Latin text.
+    let mut db = Database::new();
+    let base = face(
+        &mut db,
+        "Main-Italic",
+        "Test Sans",
+        Style::Italic,
+        400,
+        false,
+    );
+    // Same family group as `base`, upright and oblique, both cover Latin + `→`.
+    face(
+        &mut db,
+        "Main-Regular",
+        "Test Sans",
+        Style::Normal,
+        400,
+        false,
+    );
+    face(
+        &mut db,
+        "Main-Regular",
+        "Test Sans",
+        Style::Oblique,
+        400,
+        false,
+    );
+    // Different family group, no "Symbol" in its name, upright, no Latin `'a'`.
+    let gap_filler = face(
+        &mut db,
+        "AMS-Regular",
+        "Other Math",
+        Style::Normal,
+        400,
+        false,
+    );
+    assert_eq!(fallback(db, ARROW, base), Some(gap_filler));
+
+    // A matching-style face still beats an upright gap-filler.
+    let mut db = Database::new();
+    let base = face(
+        &mut db,
+        "Main-Italic",
+        "Test Sans",
+        Style::Italic,
+        400,
+        false,
+    );
+    face(
+        &mut db,
+        "AMS-Regular",
+        "Other Math",
+        Style::Normal,
+        400,
+        false,
+    );
+    let same_style = face(
+        &mut db,
+        "Main-Regular",
+        "Other Sans",
+        Style::Italic,
+        400,
+        false,
+    );
+    assert_eq!(fallback(db, ARROW, base), Some(same_style));
+
+    // End-to-end through usvg/resvg: italic `"abc →"` renders `"abc"` with the
+    // italic base face (identical to italic `"abc"` and distinct from upright)
+    // while drawing `→` from the upright symbol fallback.
+    let mut db = Database::new();
+    face(
+        &mut db,
+        "Main-Italic",
+        "Test Sans",
+        Style::Italic,
+        400,
+        false,
+    );
+    face(
+        &mut db,
+        "Main-Regular",
+        "Test Sans",
+        Style::Normal,
+        400,
+        false,
+    );
+    face(
+        &mut db,
+        "AMS-Regular",
+        "Other Math",
+        Style::Normal,
+        400,
+        false,
+    );
+    let fonts = Arc::new(db);
+    let svg = |style: &str, text: &str| {
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="40">
+                <text x="10" y="30" font-family="Test Sans" font-style="{style}" font-size="24" fill="#000000">{text}</text>
+            </svg>"##
+        )
+    };
+    let italic_arrow = rgba(&rasterize(&svg("italic", "abc →"), 1., &fonts).unwrap());
+    let italic_only = rgba(&rasterize(&svg("italic", "abc"), 1., &fonts).unwrap());
+    let upright_arrow = rgba(&rasterize(&svg("normal", "abc →"), 1., &fonts).unwrap());
+
+    let abc_right = (0..italic_only.width())
+        .filter(|&x| (0..italic_only.height()).any(|y| italic_only.get_pixel(x, y)[3] > 0))
+        .max()
+        .expect("italic abc rendered");
+    let mut differs_from_upright = 0;
+    for y in 0..italic_only.height() {
+        for x in 0..=abc_right {
+            assert_eq!(
+                italic_arrow.get_pixel(x, y),
+                italic_only.get_pixel(x, y),
+                "italic base face lost at ({x}, {y})"
+            );
+            if italic_arrow.get_pixel(x, y) != upright_arrow.get_pixel(x, y) {
+                differs_from_upright += 1;
+            }
+        }
+    }
+    assert!(
+        differs_from_upright > 20,
+        "italic and upright abc should look different ({differs_from_upright} px)"
+    );
+    let arrow_pixels = (abc_right + 1..italic_arrow.width())
+        .flat_map(|x| (0..italic_arrow.height()).map(move |y| (x, y)))
+        .filter(|&(x, y)| italic_arrow.get_pixel(x, y)[3] > 0)
+        .count();
+    assert!(
+        arrow_pixels > 10,
+        "arrow should render from the upright fallback ({arrow_pixels} px)"
+    );
+}
+
+#[test]
+fn style_distances() {
+    use Style::*;
+    for s in [Normal, Italic, Oblique] {
+        assert_eq!(style_distance(s, s), 0);
+    }
+    assert_eq!(style_distance(Italic, Oblique), 1);
+    assert_eq!(style_distance(Oblique, Italic), 1);
+    for s in [Italic, Oblique] {
+        assert_eq!(style_distance(Normal, s), 2);
+        assert_eq!(style_distance(s, Normal), 2);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The previous image, while an edited block renders.
+
+fn image_of(show: &Show) -> Option<&Arc<Graphic>> {
+    match show {
+        Show::Image(g) => Some(g),
+        _ => None,
+    }
+}
+
+fn is_placeholder(show: &Show) -> bool {
+    matches!(show, Show::Placeholder)
+}
+
+fn cached(cache: &Cache, key: &Key) -> Option<Arc<Graphic>> {
+    match cache.slots.get(key) {
+        Some(Slot::Ready { graphic, .. }) => Some(graphic.clone()),
+        _ => None,
+    }
+}
+
+fn shown_key<'a>(shown: &'a Shown, block: &Arc<str>) -> Option<&'a Key> {
+    shown.0.get(&BlockId(block.clone()))
+}
+
+#[test]
+fn a_block_shows_a_placeholder_until_its_first_image_is_ready() {
+    let (mut cache, mut shown) = (Cache::default(), Shown::default());
+    let block: Arc<str> = "x".into();
+    let (s, render) = show(&mut cache, &mut shown, &block, &k("x"));
+    assert!(is_placeholder(&s) && render);
+    let (s, render) = show(&mut cache, &mut shown, &block, &k("x"));
+    assert!(is_placeholder(&s) && !render, "rendered once");
+    assert_eq!(shown_len(&shown), 0);
+
+    cache.finish(k("x"), Ok(graphic(4, 2)));
+    let (s, render) = show(&mut cache, &mut shown, &block, &k("x"));
+    assert_eq!(pixel_size(image_of(&s).unwrap()), (4, 2));
+    assert!(!render);
+    assert_eq!(shown_key(&shown, &block), Some(&k("x")));
+}
+
+#[test]
+fn an_edited_block_keeps_its_previous_image_until_the_new_one_is_ready() {
+    let (mut cache, mut shown) = (Cache::default(), Shown::default());
+    let block: Arc<str> = "x".into();
+    show(&mut cache, &mut shown, &block, &k("x"));
+    cache.finish(k("x"), Ok(graphic(4, 2)));
+    let old = image_of(&show(&mut cache, &mut shown, &block, &k("x")).0)
+        .unwrap()
+        .clone();
+
+    // Edited: the new image renders, the old one stays, at its size.
+    for first in [true, false] {
+        let (s, render) = show(&mut cache, &mut shown, &block, &k("y"));
+        assert!(Arc::ptr_eq(image_of(&s).unwrap(), &old));
+        assert_eq!(render, first);
+    }
+    // Then the new one takes over and becomes the previous image.
+    cache.finish(k("y"), Ok(graphic(6, 3)));
+    let (s, _) = show(&mut cache, &mut shown, &block, &k("y"));
+    let new = image_of(&s).unwrap().clone();
+    assert_eq!(pixel_size(&new), (6, 3));
+    assert_eq!(shown_key(&shown, &block), Some(&k("y")));
+    let (s, _) = show(&mut cache, &mut shown, &block, &k("z"));
+    assert!(Arc::ptr_eq(image_of(&s).unwrap(), &new));
+}
+
+#[test]
+fn a_broken_edit_shows_the_error_not_the_previous_image() {
+    let (mut cache, mut shown) = (Cache::default(), Shown::default());
+    let block: Arc<str> = "x".into();
+    show(&mut cache, &mut shown, &block, &k("x"));
+    cache.finish(k("x"), Ok(graphic(4, 2)));
+    show(&mut cache, &mut shown, &block, &k("x"));
+
+    let (s, _) = show(&mut cache, &mut shown, &block, &k("bad"));
+    assert!(
+        image_of(&s).is_some(),
+        "still the previous image while it renders"
+    );
+    cache.finish(k("bad"), Err("Math error: nope".into()));
+    match show(&mut cache, &mut shown, &block, &k("bad")) {
+        (Show::Error(e), false) => assert_eq!(e.as_ref(), "Math error: nope"),
+        _ => panic!("not the error"),
+    }
+    assert_eq!(shown_len(&shown), 0, "forgotten");
+    // Fixed again: there's nothing left to show meanwhile.
+    let (s, render) = show(&mut cache, &mut shown, &block, &k("fixed"));
+    assert!(is_placeholder(&s) && render);
+}
+
+#[test]
+fn the_previous_image_is_kept_across_scale_factors_but_not_themes() {
+    let (mut cache, mut shown) = (Cache::default(), Shown::default());
+    let block: Arc<str> = "x".into();
+    let light = key(Kind::Math, "x", false, 100);
+    show(&mut cache, &mut shown, &block, &light);
+    cache.finish(light.clone(), Ok(graphic(4, 2)));
+    show(&mut cache, &mut shown, &block, &light);
+
+    let (s, render) = show(
+        &mut cache,
+        &mut shown,
+        &block,
+        &key(Kind::Math, "x", false, 200),
+    );
+    assert!(image_of(&s).is_some() && render, "another scale factor");
+    let (s, render) = show(
+        &mut cache,
+        &mut shown,
+        &block,
+        &key(Kind::Math, "x", true, 100),
+    );
+    assert!(is_placeholder(&s) && render, "the other theme's colors");
+}
+
+#[test]
+fn an_evicted_previous_image_is_never_drawn_again() {
+    let (mut cache, mut shown) = (Cache::default(), Shown::default());
+    let block: Arc<str> = "x".into();
+    cache.finish_within(k("a"), Ok(graphic(10, 1)), 50);
+    show(&mut cache, &mut shown, &block, &k("a"));
+    assert!(image_of(&show(&mut cache, &mut shown, &block, &k("b")).0).is_some());
+    // Something else evicts it (and its texture is dropped).
+    let evicted = cache.finish_within(k("other"), Ok(graphic(10, 1)), 40);
+    assert_eq!(evicted.len(), 1);
+    let (s, render) = show(&mut cache, &mut shown, &block, &k("b"));
+    assert!(is_placeholder(&s) && !render);
+    assert!(cached(&cache, &k("a")).is_none(), "not brought back");
+    assert_eq!(cache.bytes, 40);
+}
+
+#[test]
+fn a_previous_image_on_screen_is_the_last_to_be_evicted() {
+    let (mut cache, mut shown) = (Cache::default(), Shown::default());
+    let block: Arc<str> = "x".into();
+    // 40 bytes each, room for two.
+    let budget = 100;
+    cache.finish_within(k("a"), Ok(graphic(10, 1)), budget);
+    show(&mut cache, &mut shown, &block, &k("a"));
+    cache.finish_within(k("d"), Ok(graphic(10, 1)), budget);
+    // "a" is older than "d", but it's on screen while "b" renders.
+    show(&mut cache, &mut shown, &block, &k("b"));
+    cache.finish_within(k("c"), Ok(graphic(10, 1)), budget);
+    assert!(cached(&cache, &k("a")).is_some());
+    assert!(cached(&cache, &k("d")).is_none());
+    assert!(cache.ready(&k("d")).is_none());
+}
+
+/// Live-reloading a block over and over: one previous image per block, and
+/// the pixels stay within the budget, every image either cached or handed
+/// back to have its texture dropped.
+#[test]
+fn repeated_edits_stay_within_the_budget() {
+    let (mut cache, mut shown) = (Cache::default(), Shown::default());
+    let block: Arc<str> = "x".into();
+    let budget = 3 * 40;
+    let mut evicted = 0;
+    for i in 0..50 {
+        let key = k(&i.to_string());
+        let (s, render) = show(&mut cache, &mut shown, &block, &key);
+        assert!(render);
+        assert_eq!(is_placeholder(&s), i == 0, "{i}");
+        evicted += cache
+            .finish_within(key.clone(), Ok(graphic(10, 1)), budget)
+            .len();
+        assert!(cache.bytes <= budget, "{i}: {} bytes", cache.bytes);
+        assert!(image_of(&show(&mut cache, &mut shown, &block, &key).0).is_some());
+        assert_eq!(shown_len(&shown), 1);
+    }
+    let ready = cache
+        .slots
+        .values()
+        .filter(|s| matches!(s, Slot::Ready { .. }))
+        .count();
+    assert_eq!(ready, 3);
+    assert_eq!(ready + evicted, 50);
+}
+
+#[test]
+fn cache_ready_never_starts_a_render() {
+    let mut cache = Cache::default();
+    assert!(cache.ready(&k("a")).is_none());
+    assert!(cache.slots.is_empty());
+    cache.lookup(&k("a"));
+    assert!(cache.ready(&k("a")).is_none(), "pending");
+    cache.finish(k("bad"), Err("e".into()));
+    assert!(cache.ready(&k("bad")).is_none());
+    cache.finish(k("a"), Ok(graphic(1, 1)));
+    assert!(cache.ready(&k("a")).is_some());
+}
+
+// Which blocks are which across a reload.
+
+/// The math and diagram blocks of `src`, as `(kind, source)`.
+fn graphics_of(doc: &Document) -> Vec<(Kind, String)> {
+    graphics_in(&doc.blocks)
+        .into_iter()
+        .map(|(kind, s)| (kind, s.to_string()))
+        .collect()
+}
+
+#[test]
+fn graphics_in_finds_nested_blocks_in_document_order() {
+    let doc = markdown::parse(
+        "$$\na\n$$\n\n> ```mermaid\n> graph LR; B-->C\n> ```\n\n\
+         - item\n\n  $$\n  c\n  $$\n\nText[^n]\n\n[^n]: Note\n\n    $$\n    d\n    $$\n\n\
+         # Heading\n\n| x |\n|---|\n| y |\n\n```rust\nfn main() {}\n```\n\n---\n\n![i](i.png)\n",
+    );
+    assert_eq!(
+        graphics_of(&doc),
+        [
+            (Kind::Math, "a".into()),
+            (Kind::Mermaid, "graph LR; B-->C".into()),
+            (Kind::Math, "c".into()),
+            (Kind::Math, "d".into()),
+        ]
+    );
+}
+
+fn as_refs(v: &[(Kind, Arc<str>)]) -> Vec<(Kind, &Arc<str>)> {
+    v.iter().map(|(k, s)| (*k, s)).collect()
+}
+
+/// `pair_up` for blocks written as letters: a lowercase one is math, an
+/// uppercase one a diagram, and the letter is its source.
+fn pairs(old: &str, new: &str) -> Vec<(usize, usize)> {
+    let blocks = |s: &str| -> Vec<(Kind, Arc<str>)> {
+        s.chars()
+            .map(|c| {
+                let kind = if c.is_lowercase() {
+                    Kind::Math
+                } else {
+                    Kind::Mermaid
+                };
+                (kind, c.to_lowercase().to_string().into())
+            })
+            .collect()
+    };
+    let (old, new) = (blocks(old), blocks(new));
+    let mut p = pair_up(&as_refs(&old), &as_refs(&new));
+    p.sort();
+    p
+}
+
+#[test]
+fn pair_up_matches_unchanged_ends_then_the_middle_one_to_one() {
+    // Old blocks, new blocks, and which old one each new one replaces.
+    type Case = (&'static str, &'static str, &'static [(usize, usize)]);
+    let cases: &[Case] = &[
+        ("", "", &[]),
+        ("a", "", &[]),
+        ("", "a", &[]),
+        // Unchanged.
+        ("aB", "aB", &[(0, 0), (1, 1)]),
+        // One edited, at the start, in the middle or at the end.
+        ("aBc", "xBc", &[(0, 0), (1, 1), (2, 2)]),
+        ("aBc", "aYc", &[(0, 0), (1, 1), (2, 2)]),
+        ("aBc", "aBx", &[(0, 0), (1, 1), (2, 2)]),
+        // Two edited.
+        ("aBc", "xYc", &[(0, 0), (1, 1), (2, 2)]),
+        // Edited into another kind: not the same block.
+        ("aB", "AB", &[(1, 1)]),
+        ("aB", "Ab", &[]),
+        // Inserted or removed: the others keep theirs, a new one has none.
+        ("ac", "axc", &[(0, 0), (1, 2)]),
+        ("axc", "ac", &[(0, 0), (2, 1)]),
+        ("a", "xa", &[(0, 1)]),
+        ("a", "ax", &[(0, 0)]),
+        // Edited and inserted: unclear which is which.
+        ("aBc", "axYc", &[(0, 0), (2, 3)]),
+        // Deleted one and inserted another: keep the unchanged block, leave
+        // the inserted one unmatched instead of pairing it with another block.
+        ("ab", "bc", &[(1, 0)]),
+        ("ab", "ca", &[(0, 1)]),
+        ("AB", "BC", &[(1, 0)]),
+        // Unchanged middle block splits edits and insertions into separate gaps.
+        ("abc", "xby", &[(0, 0), (1, 1), (2, 2)]),
+        ("abc", "axcy", &[(0, 0), (1, 1), (2, 2)]),
+        ("abcd", "bxc", &[(1, 0), (2, 2)]),
+        // Longer middle LCS wins whether advancing old or new first, and
+        // consecutive identical anchors advance both indices without reusing
+        // one new element for repeated old elements.
+        ("xbc", "bcx", &[(1, 0), (2, 1)]),
+        ("bcx", "xbc", &[(0, 1), (1, 2)]),
+        ("abbc", "dbbe", &[(0, 0), (1, 1), (2, 2), (3, 3)]),
+        ("aaabc", "bcxay", &[(3, 0), (4, 1)]),
+        // Reordered blocks match an unchanged one without cross-pairing.
+        ("ab", "ba", &[(1, 0)]),
+        // Duplicates aren't counted twice.
+        ("aa", "a", &[(0, 0)]),
+        ("a", "aa", &[(0, 0)]),
+        ("aa", "aa", &[(0, 0), (1, 1)]),
+    ];
+    for (old, new, want) in cases {
+        assert_eq!(pairs(old, new), *want, "{old:?} → {new:?}");
+    }
+}
+
+#[test]
+fn pair_up_caps_middle_diff_table_size() {
+    // At the exact cap (255 + 1) * (255 + 1) == 65_536, the middle pairs;
+    // one block larger on either side skips the middle (even with a shared
+    // middle element) and keeps only the unchanged ends.
+    let make = |prefix: &str, count: usize, mid: bool| -> Vec<(Kind, Arc<str>)> {
+        let mut v = vec![(Kind::Math, "head".into())];
+        for i in 0..count {
+            let s = if mid && i == 1 {
+                "mid".into()
+            } else {
+                format!("{prefix}{i}").into()
+            };
+            v.push((Kind::Math, s));
+        }
+        v.push((Kind::Math, "tail".into()));
+        v
+    };
+    let old_fit = make("a", 255, false);
+    let new_fit = make("b", 255, false);
+    assert_eq!(
+        pair_up(&as_refs(&old_fit), &as_refs(&new_fit)).len(),
+        257,
+        "exact cap pairs the middle"
+    );
+    for (m, n) in [(256, 255), (255, 256)] {
+        let old_big = make("a", m, true);
+        let new_big = make("b", n, true);
+        assert_eq!(
+            pair_up(&as_refs(&old_big), &as_refs(&new_big)),
+            vec![(0, 0), (m + 1, n + 1)],
+            "{m}×{n}: above cap keeps only the unchanged ends"
+        );
+    }
+}
+
+#[test]
+fn carry_over_moves_previous_images_to_the_edited_blocks() {
+    let old = markdown::parse("$$\na\n$$\n\n> $$\n> b\n> $$\n\n- $$\n  c\n  $$\n");
+    let new = markdown::parse("# New\n\n$$\na\n$$\n\n> $$\n> b2\n> $$\n\n- $$\n  c\n  $$\n");
+    let (old_g, new_g) = (graphics_in(&old.blocks), graphics_in(&new.blocks));
+    assert_eq!(old_g.len(), 3);
+    assert_eq!(new_g.len(), 3);
+    let mut shown = Shown::default();
+    for (i, (_, s)) in old_g.iter().enumerate() {
+        shown.0.insert(BlockId((*s).clone()), k(&format!("key{i}")));
+    }
+    shown.carry_over(&old, &new);
+    for (i, (_, s)) in new_g.iter().enumerate() {
+        assert_eq!(shown_key(&shown, s), Some(&k(&format!("key{i}"))), "{i}");
+    }
+    // Only the new blocks are left; the old ones' sources are let go.
+    assert_eq!(shown_len(&shown), 3);
+    for (_, s) in &old_g {
+        assert!(shown_key(&shown, s).is_none());
+        assert_eq!(Arc::strong_count(s), 1);
+    }
+
+    // A block that showed nothing yet stays without a previous image.
+    let mut shown = Shown::default();
+    shown.carry_over(&old, &new);
+    assert_eq!(shown_len(&shown), 0);
+}
+
+#[test]
+fn block_ids_are_the_source_arcs_not_their_text() {
+    use std::hash::{BuildHasher, RandomState};
+    let a: Arc<str> = "same".into();
+    let b: Arc<str> = "same".into();
+    assert!(BlockId(a.clone()) == BlockId(a.clone()));
+    assert!(BlockId(a.clone()) != BlockId(b.clone()));
+    let hasher = RandomState::new();
+    assert_eq!(
+        hasher.hash_one(BlockId(a.clone())),
+        hasher.hash_one(BlockId(a.clone()))
+    );
+    assert_ne!(
+        hasher.hash_one(BlockId(a.clone())),
+        hasher.hash_one(BlockId(b.clone()))
+    );
+}
+
+#[test]
+fn cache_ready_makes_the_image_the_most_recently_used() {
+    let used = |cache: &Cache, name: &str| match cache.slots.get(&k(name)) {
+        Some(Slot::Ready { used, .. }) => *used,
+        _ => panic!("{name} not ready"),
+    };
+    let mut cache = Cache::default();
+    cache.finish(k("a"), Ok(graphic(1, 1)));
+    cache.finish(k("b"), Ok(graphic(1, 1)));
+    assert!(used(&cache, "a") < used(&cache, "b"));
+    cache.ready(&k("a"));
+    assert!(used(&cache, "a") > used(&cache, "b"), "strictly newer");
+}

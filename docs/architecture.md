@@ -190,6 +190,7 @@ classDiagram
         doc: Arc~Document~
         rows: Arc~Rows~
         code_scroll: CodeScrollMap  shared horizontal scroll per split code block
+        shown: ShownMap  last image of each math or diagram block
         mtime: Option~SystemTime~
         list: ListState  scroll + measured heights
         scroll_rest: f32  rest of a key scroll, either way, for later frames
@@ -219,7 +220,10 @@ classDiagram
 - `Tab::replace` swaps in a newly parsed document and keeps the scroll
   position on the same block, found by content: blocks inserted, deleted or
   resized above it, or edits to the block itself, don't move the reader to
-  another section (`Rows::remap_row`, see [rendering.md](rendering.md)). Live
+  another section (`Rows::remap_row`, see [rendering.md](rendering.md)). Edited
+  math and diagram blocks keep their previous image while they render again
+  (`Shown::carry_over`, see
+  [rendering.md](rendering.md#images-rendered-in-the-background)). Live
   reload and `Ctrl+R` both use it. Then `forget_images` drops the document's
   local images from GPUI's cache so they're read again: all of them for
   `Ctrl+R`, and those whose on-disk state changed (appeared, vanished, or
