@@ -91,58 +91,58 @@ exclude_re = [
 
     # trim_start retaining zero-length spans is unobservable: its only caller
     # immediately calls trim_end, which removes them before returning the paragraph.
-    '''^crates/mdview-core/src/markdown\.rs:100:27: replace < with <= in RichText::trim_start$''',
+    '''^crates/mdview-core/src/markdown\.rs:119:27: replace < with <= in RichText::trim_start$''',
 
     # These parser option flags have disjoint bits; OR and XOR produce the same
     # option set.
-    '''^crates/mdview-core/src/markdown\.rs:202:9: replace \| with \^ in parse$''',
-    '''^crates/mdview-core/src/markdown\.rs:201:9: replace \| with \^ in parse$''',
-    '''^crates/mdview-core/src/markdown\.rs:200:9: replace \| with \^ in parse$''',
-    '''^crates/mdview-core/src/markdown\.rs:199:9: replace \| with \^ in parse$''',
-    '''^crates/mdview-core/src/markdown\.rs:198:9: replace \| with \^ in parse$''',
+    '''^crates/mdview-core/src/markdown\.rs:256:9: replace \| with \^ in parse$''',
+    '''^crates/mdview-core/src/markdown\.rs:255:9: replace \| with \^ in parse$''',
+    '''^crates/mdview-core/src/markdown\.rs:254:9: replace \| with \^ in parse$''',
+    '''^crates/mdview-core/src/markdown\.rs:253:9: replace \| with \^ in parse$''',
+    '''^crates/mdview-core/src/markdown\.rs:252:9: replace \| with \^ in parse$''',
 
     # The wildcard match arm also ignores Event::Html.
-    '''^crates/mdview-core/src/markdown\.rs:273:17: delete match arm Event::Html\(_\) in P<'a>::blocks$''',
+    '''^crates/mdview-core/src/markdown\.rs:334:17: delete match arm Event::Html\(_\) in P<'a>::blocks$''',
 
     # The fallback blocks() parses paragraph children and consumes End(Paragraph),
     # exactly like the explicit arm.
-    '''^crates/mdview-core/src/markdown\.rs:281:13: delete match arm Tag::Paragraph in P<'a>::block$''',
+    '''^crates/mdview-core/src/markdown\.rs:342:13: delete match arm Tag::Paragraph in P<'a>::block$''',
 
     # HtmlBlock contains only Html events then End(HtmlBlock). The fallback blocks()
     # ignores the Html events and consumes End, just like skip_to_end().
-    '''^crates/mdview-core/src/markdown\.rs:400:13: delete match arm Tag::HtmlBlock in P<'a>::block$''',
+    '''^crates/mdview-core/src/markdown\.rs:463:13: delete match arm Tag::HtmlBlock in P<'a>::block$''',
 
     # skip_to_end is called only for HtmlBlock, whose children are Html events with
     # no nested Start/End events. depth is always zero; the first End always
     # returns.
-    '''^crates/mdview-core/src/markdown\.rs:410:17: delete match arm Event::Start\(_\) in P<'a>::skip_to_end$''',
-    '''^crates/mdview-core/src/markdown\.rs:411:34: replace match guard depth == 0 with true in P<'a>::skip_to_end$''',
-    '''^crates/mdview-core/src/markdown\.rs:412:17: delete match arm Event::End\(_\) in P<'a>::skip_to_end$''',
-    '''^crates/mdview-core/src/markdown\.rs:410:42: replace \+= with -= in P<'a>::skip_to_end$''',
-    '''^crates/mdview-core/src/markdown\.rs:410:42: replace \+= with \*= in P<'a>::skip_to_end$''',
-    '''^crates/mdview-core/src/markdown\.rs:412:40: replace -= with \+= in P<'a>::skip_to_end$''',
-    '''^crates/mdview-core/src/markdown\.rs:412:40: replace -= with /= in P<'a>::skip_to_end$''',
+    '''^crates/mdview-core/src/markdown\.rs:490:17: delete match arm Event::Start\(_\) in P<'a>::skip_to_end$''',
+    '''^crates/mdview-core/src/markdown\.rs:491:34: replace match guard depth == 0 with true in P<'a>::skip_to_end$''',
+    '''^crates/mdview-core/src/markdown\.rs:492:17: delete match arm Event::End\(_\) in P<'a>::skip_to_end$''',
+    '''^crates/mdview-core/src/markdown\.rs:490:42: replace \+= with -= in P<'a>::skip_to_end$''',
+    '''^crates/mdview-core/src/markdown\.rs:490:42: replace \+= with \*= in P<'a>::skip_to_end$''',
+    '''^crates/mdview-core/src/markdown\.rs:492:40: replace -= with \+= in P<'a>::skip_to_end$''',
+    '''^crates/mdview-core/src/markdown\.rs:492:40: replace -= with /= in P<'a>::skip_to_end$''',
 
     # inlines(true) stops only at a non-inline event or DisplayMath. DisplayMath is
     # handled by the preceding arm, so this inline guard is unreachable.
-    '''^crates/mdview-core/src/markdown\.rs:453:29: replace match guard is_inline\(ev\) with false in P<'a>::paragraph$''',
+    '''^crates/mdview-core/src/markdown\.rs:535:29: replace match guard is_inline\(ev\) with false in P<'a>::paragraph$''',
 
     # The unlinked-image branch requires link == None; LINK is cleared together with
     # link, so style cannot already contain LINK.
-    '''^crates/mdview-core/src/markdown\.rs:521:53: replace \| with \^ in P<'a>::inlines$''',
+    '''^crates/mdview-core/src/markdown\.rs:602:53: replace \| with \^ in P<'a>::inlines$''',
 
     # CODE is added only to a single Code event, never to the running style; OR and
     # XOR agree.
-    '''^crates/mdview-core/src/markdown\.rs:550:41: replace \| with \^ in P<'a>::inlines$''',
+    '''^crates/mdview-core/src/markdown\.rs:631:41: replace \| with \^ in P<'a>::inlines$''',
 
     # pulldown-cmark treats footnote references as links and does not emit them
     # inside links; image descriptions are handled earlier. The running style cannot
     # contain LINK here.
-    '''^crates/mdview-core/src/markdown\.rs:566:56: replace \| with \^ in P<'a>::inlines$''',
+    '''^crates/mdview-core/src/markdown\.rs:652:44: replace \| with \^ in P<'a>::inlines$''',
 
     # The list handler consumes both tight and loose TaskListMarker events before
     # parsing item inlines.
-    '''^crates/mdview-core/src/markdown\.rs:568:17: delete match arm Event::TaskListMarker\(c\) in P<'a>::inlines$''',
+    '''^crates/mdview-core/src/markdown\.rs:654:17: delete match arm Event::TaskListMarker\(c\) in P<'a>::inlines$''',
 
     # O_NOFOLLOW and O_NONBLOCK have disjoint bits on every platform; OR and
     # XOR produce the same open flags.

@@ -1,5 +1,6 @@
 ---
 source: crates/mdview-core/tests/snapshots.rs
+assertion_line: 16
 expression: "dump::document(&doc)"
 input_file: crates/mdview-core/tests/fixtures/images.md
 ---
@@ -36,8 +37,9 @@ paragraph
   link 0: icon.png
   link 1: page.md
 paragraph
-  "⟦L0|[fig]⟧⟦L|[fig]⟧"
+  "⟦L0|[fig]⟧⟦L1|[fig]⟧"
   link 0: fig.png
+  link 1 → footnote [^fig]
 footnote [^fig]
   paragraph
     "A footnote."
