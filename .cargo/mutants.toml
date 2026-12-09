@@ -4,6 +4,10 @@
 # Exact mutation names keep exclusions scoped to reviewed equivalent substitutions.
 exclude_re = [
 
+    # `anchor(ix)` is known to be None when the scan for the next anchor
+    # starts, so starting it at `ix` instead of `ix + 1` finds the same one.
+    '''^src/rows\.rs:378:21: replace \+ with \* in match_changed$''',
+
     # Rust handles single quotes as characters/lifetimes before consulting quotes;
     # BASE only adds single quotes.
     '''^crates/mdview-core/src/highlight\.rs:170:9: delete field quotes from struct Lang expression in lang_def$''',
@@ -154,10 +158,10 @@ exclude_re = [
 
     # Window listeners run once per phase; handling a move or release in the
     # capture phase instead of the bubble phase does the same once.
-    '''^src/viewer\.rs:641:30: replace == with != in Viewer::track_thumb_drag$''',
-    '''^src/viewer\.rs:658:30: replace == with != in Viewer::track_thumb_drag$''',
+    '''^src/viewer\.rs:813:30: replace == with != in Viewer::track_thumb_drag$''',
+    '''^src/viewer\.rs:830:30: replace == with != in Viewer::track_thumb_drag$''',
 
     # A click exactly on the thumb's top edge hits the thumb, which stops the
     # event before the track sees it.
-    '''^src/viewer\.rs:708:44: replace < with <= in Viewer::render_scrollbar$''',
+    '''^src/viewer\.rs:880:44: replace < with <= in Viewer::render_scrollbar$''',
 ]
