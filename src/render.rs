@@ -3,18 +3,19 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    ops::Range,
     path::Path,
     rc::Rc,
     sync::Arc,
 };
 
 use gpui::{
-    AnyElement, App, AvailableSpace, Bounds, ClickEvent, Element, ElementId, Font, FontFeatures,
-    FontStyle, FontWeight, GlobalElementId, Hsla, InspectorElementId, InteractiveElement,
-    InteractiveText, IntoElement, LayoutId, Length, ObjectFit, ParentElement, Pixels, ScrollHandle,
-    SharedString, StatefulInteractiveElement, StrikethroughStyle, Style, Styled, StyledImage,
-    StyledText, TextRun, UnderlineStyle, WeakEntity, Window, div, img, prelude::FluentBuilder, px,
-    relative, size,
+    AnyElement, App, AvailableSpace, Bounds, ClickEvent, CursorStyle, Element, ElementId, Font,
+    FontFeatures, FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
+    InspectorElementId, InteractiveElement, InteractiveText, IntoElement, LayoutId, Length,
+    ObjectFit, ParentElement, Pixels, ScrollHandle, SharedString, StatefulInteractiveElement,
+    StrikethroughStyle, Style, Styled, StyledImage, StyledText, TextLayout, TextRun,
+    UnderlineStyle, WeakEntity, Window, div, img, prelude::FluentBuilder, px, relative, size,
 };
 
 use crate::{
@@ -26,6 +27,7 @@ use crate::{
         STRIKE,
     },
     rows::{self, Row},
+    selection::{self, Key, Selection},
     theme::Theme,
     viewer::Viewer,
 };
@@ -61,7 +63,28 @@ pub struct RenderCx {
     pub code_scroll: CodeScrollMap,
     /// The tab's last image of each math and diagram block.
     pub shown: ShownMap,
+    /// The tab's selection, when it covers any text.
+    pub selection: Option<Rc<Selection>>,
+    /// Where this frame draws each selectable text (see [`TextHit`]).
+    pub hits: Hits,
 }
+
+/// A selectable text drawn this frame, so `viewer.rs` can find the text
+/// position under the mouse.
+pub struct TextHit {
+    /// The text's place in the document (see [`selection::Key`]).
+    pub key: Key,
+    /// Where `text` starts in the text at `key`: a code chunk's offset in
+    /// its code block, else 0.
+    pub base: usize,
+    pub text: SharedString,
+    /// Laid out and positioned (prepainted) this frame.
+    pub layout: TextLayout,
+}
+
+/// The texts the current frame drew, in no particular order. The viewer
+/// clears it before each frame; each text adds itself once it's positioned.
+pub type Hits = Rc<RefCell<Vec<TextHit>>>;
 
 impl RenderCx {
     fn font(&self, mono: bool, weight: FontWeight, italic: bool) -> Font {
@@ -83,12 +106,25 @@ impl RenderCx {
     }
 }
 
-/// Per-row rendering state: element ids, plus the window and app, which
-/// math blocks need to fetch their images.
+/// Per-row rendering state: element ids, the selection key of the block
+/// being drawn, plus the window and app, which math blocks need to fetch
+/// their images.
 struct Cx<'a> {
     ids: IdGen,
+    /// The `selection::Key` of the block (or table row) being drawn.
+    path: Vec<u32>,
     window: &'a mut Window,
     app: &'a mut App,
+}
+
+impl Cx<'_> {
+    /// Runs `f` for the child `ix` of the block being drawn.
+    fn at<R>(&mut self, ix: usize, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.path.push(ix as u32);
+        let r = f(self);
+        self.path.pop();
+        r
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -125,8 +161,19 @@ pub fn render_row(
     window: &mut Window,
     app: &mut App,
 ) -> AnyElement {
+    // The selection key of what the row draws: see `selection::Key`.
+    let path = match *row {
+        Row::Block(block) | Row::CodeChunk { block, .. } | Row::QuoteHeader { block } => {
+            vec![block]
+        }
+        Row::TableHeader { block, .. } => vec![block, 0],
+        Row::TableBody { block, row, .. } => vec![block, row + 1],
+        Row::ListItem { block, item, .. } => vec![block, item],
+        Row::QuoteBlock { block, child, .. } => vec![block, child],
+    };
     let mut c = Cx {
         ids: IdGen(ix.wrapping_mul(100_000)),
+        path: path.into_iter().map(|i| i as u32).collect(),
         window,
         app,
     };
@@ -141,7 +188,7 @@ pub fn render_row(
             let Block::Table { aligns, header, .. } = &doc.blocks[*block] else {
                 unreachable!("TableHeader row points to a Table block");
             };
-            let el = table_row(aligns, header, true, rcx, &mut c.ids)
+            let el = table_row(aligns, header, true, rcx, &mut c)
                 .border_t_1()
                 .border_l_1()
                 .border_r_1()
@@ -155,7 +202,7 @@ pub fn render_row(
             let Block::Table { aligns, rows, .. } = &doc.blocks[*block] else {
                 unreachable!("TableBody row points to a Table block");
             };
-            let el = table_row(aligns, &rows[*row], false, rcx, &mut c.ids)
+            let el = table_row(aligns, &rows[*row], false, rcx, &mut c)
                 .border_t_1()
                 .border_l_1()
                 .border_r_1()
@@ -192,12 +239,13 @@ pub fn render_row(
             let el = code_box(
                 lang,
                 &code[*start..*end],
+                *start,
                 &sliced,
                 *first,
                 *last,
                 Some(&scroll),
                 rcx,
-                &mut c.ids,
+                &mut c,
             )
             .into_any_element();
             row_frame(ix, if *last { RowPad::Block } else { RowPad::None }, el)
@@ -394,21 +442,25 @@ impl Element for SharedWidth {
     }
 }
 
+/// A code block, or the chunk of one that starts `base` bytes into its code.
 #[allow(clippy::too_many_arguments)]
 fn code_box(
     lang: &str,
     code: &str,
+    base: usize,
     highlights: &[Highlight],
     first: bool,
     last: bool,
     scroll: Option<&CodeScroll>,
     rcx: &RenderCx,
-    ids: &mut IdGen,
+    c: &mut Cx,
 ) -> gpui::Div {
     let t = &rcx.theme;
+    let runs = code_runs(code, highlights, rcx);
+    let (text, hit) = selectable(SharedString::from(code.to_owned()), runs, base, rcx, c);
     let inner = div()
         .whitespace_nowrap()
-        .child(code_text(code, highlights, rcx))
+        .child(Selectable::new(text.into_any_element(), hit, rcx))
         .into_any_element();
     let inner = match scroll {
         Some(s) => SharedWidth::new(inner, s.max_width.clone()).into_any_element(),
@@ -422,7 +474,7 @@ fn code_box(
         .when(last, |d| d.rounded_b_md())
         .child(
             div()
-                .id(ids.next())
+                .id(c.ids.next())
                 .w_full()
                 .overflow_x_scroll()
                 // Without this, GPUI turns a vertical wheel over a block that
@@ -496,7 +548,8 @@ fn list_item_row(
             div().flex_1().min_w_0().flex().flex_col().gap_2().children(
                 item.blocks
                     .iter()
-                    .map(|b| render_block(b, rcx, c, depth + 1)),
+                    .enumerate()
+                    .map(|(j, b)| c.at(j, |c| render_block(b, rcx, c, depth + 1))),
             ),
         )
 }
@@ -506,7 +559,7 @@ fn table_row(
     cells: &[RichText],
     head: bool,
     rcx: &RenderCx,
-    ids: &mut IdGen,
+    c: &mut Cx,
 ) -> gpui::Div {
     let t = &rcx.theme;
     div()
@@ -524,17 +577,19 @@ fn table_row(
                 .when(i > 0, |d| d.border_l_1().border_color(t.border))
                 .when(align == Align::Center, |d| d.text_center())
                 .when(align == Align::Right, |d| d.text_right())
-                .child(rich_text(
-                    cell,
-                    if head {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    },
-                    t.fg,
-                    rcx,
-                    ids,
-                ))
+                .child(c.at(i, |c| {
+                    rich_text(
+                        cell,
+                        if head {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        },
+                        t.fg,
+                        rcx,
+                        c,
+                    )
+                }))
         }))
 }
 
@@ -559,12 +614,12 @@ fn render_block(block: &Block, rcx: &RenderCx, c: &mut Cx, depth: usize) -> AnyE
                 .when(*level <= 2, |d| {
                     d.pb_2().border_b_1().border_color(t.border)
                 })
-                .child(rich_text(text, weight, color, rcx, &mut c.ids))
+                .child(rich_text(text, weight, color, rcx, c))
                 .into_any_element()
         }
         Block::Paragraph(text) => div()
             .w_full()
-            .child(rich_text(text, FontWeight::NORMAL, t.fg, rcx, &mut c.ids))
+            .child(rich_text(text, FontWeight::NORMAL, t.fg, rcx, c))
             .into_any_element(),
         Block::Images(images) => div()
             .w_full()
@@ -577,7 +632,7 @@ fn render_block(block: &Block, rcx: &RenderCx, c: &mut Cx, depth: usize) -> AnyE
             lang,
             code,
             highlights,
-        } => code_box(lang, code, highlights, true, true, None, rcx, &mut c.ids).into_any_element(),
+        } => code_box(lang, code, 0, highlights, true, true, None, rcx, c).into_any_element(),
         Block::Quote { callout, blocks } => {
             let color = callout.map(|c| t.callout(c)).unwrap_or(t.border);
             div()
@@ -591,7 +646,12 @@ fn render_block(block: &Block, rcx: &RenderCx, c: &mut Cx, depth: usize) -> AnyE
                 .py_1()
                 .when(callout.is_none(), |d| d.text_color(t.muted))
                 .when_some(*callout, |d, c| d.child(quote_callout(c, color)))
-                .children(blocks.iter().map(|b| render_block(b, rcx, c, depth + 1)))
+                .children(
+                    blocks
+                        .iter()
+                        .enumerate()
+                        .map(|(j, b)| c.at(j, |c| render_block(b, rcx, c, depth + 1))),
+                )
                 .into_any_element()
         }
         Block::List { start, items } => div()
@@ -603,7 +663,7 @@ fn render_block(block: &Block, rcx: &RenderCx, c: &mut Cx, depth: usize) -> AnyE
                 items
                     .iter()
                     .enumerate()
-                    .map(|(i, item)| list_item_row(*start, i, item, depth, rcx, c)),
+                    .map(|(i, item)| c.at(i, |c| list_item_row(*start, i, item, depth, rcx, c))),
             )
             .into_any_element(),
         Block::Table {
@@ -618,10 +678,10 @@ fn render_block(block: &Block, rcx: &RenderCx, c: &mut Cx, depth: usize) -> AnyE
                 .border_1()
                 .border_color(t.border)
                 .rounded_md()
-                .child(table_row(aligns, header, true, rcx, &mut c.ids));
-            for r in rows {
+                .child(c.at(0, |c| table_row(aligns, header, true, rcx, c)));
+            for (i, r) in rows.iter().enumerate() {
                 el = el.child(
-                    table_row(aligns, r, false, rcx, &mut c.ids)
+                    c.at(i + 1, |c| table_row(aligns, r, false, rcx, c))
                         .border_t_1()
                         .border_color(t.border),
                 );
@@ -646,7 +706,12 @@ fn render_block(block: &Block, rcx: &RenderCx, c: &mut Cx, depth: usize) -> AnyE
                     .gap_2()
                     // A no-op outside tests (GPUI's `test-support`).
                     .debug_selector(|| "footnote-body".into())
-                    .children(blocks.iter().map(|b| render_block(b, rcx, c, depth + 1))),
+                    .children(
+                        blocks
+                            .iter()
+                            .enumerate()
+                            .map(|(j, b)| c.at(j, |c| render_block(b, rcx, c, depth + 1))),
+                    ),
             )
             .into_any_element(),
         Block::Math(tex) => graphics::element(Kind::Math, tex, rcx, c.window, c.app),
@@ -660,8 +725,9 @@ fn render_block(block: &Block, rcx: &RenderCx, c: &mut Cx, depth: usize) -> AnyE
     }
 }
 
-/// A code block's text, colored with the highlights computed at parse time.
-fn code_text(code: &str, highlights: &[Highlight], rcx: &RenderCx) -> StyledText {
+/// The runs that color a code block's text with the highlights computed at
+/// parse time.
+fn code_runs(code: &str, highlights: &[Highlight], rcx: &RenderCx) -> Vec<TextRun> {
     let t = &rcx.theme;
     let run = |len, color, italic| TextRun {
         len,
@@ -683,7 +749,147 @@ fn code_text(code: &str, highlights: &[Highlight], rcx: &RenderCx) -> StyledText
     if pos < code.len() {
         runs.push(run(code.len() - pos, t.fg, false));
     }
-    StyledText::new(SharedString::from(code.to_owned())).with_runs(runs)
+    runs
+}
+
+/// `text` styled with `runs`, its selected part highlighted, and the record
+/// that lets the mouse select in it. `text` is the block's at `c.path`, or
+/// the part of it that starts `base` bytes in.
+fn selectable(
+    text: SharedString,
+    mut runs: Vec<TextRun>,
+    base: usize,
+    rcx: &RenderCx,
+    c: &Cx,
+) -> (StyledText, TextHit) {
+    let key = Key(c.path.clone());
+    if let Some(sel) = &rcx.selection
+        && let Some(r) = sel.range_in(&key, base..base + text.len())
+    {
+        let r = selection::floor_boundary(&text, r.start - base)
+            ..selection::floor_boundary(&text, r.end - base);
+        runs = highlight_runs(runs, r, rcx.theme.selection);
+    }
+    let styled = StyledText::new(text.clone()).with_runs(runs);
+    let hit = TextHit {
+        key,
+        base,
+        text,
+        layout: styled.layout().clone(),
+    };
+    (styled, hit)
+}
+
+/// `runs` split where `range` starts and ends, with the runs inside it on
+/// the `bg` background.
+fn highlight_runs(runs: Vec<TextRun>, range: Range<usize>, bg: Hsla) -> Vec<TextRun> {
+    let mut out = Vec::with_capacity(runs.len() + 2);
+    let mut pos = 0;
+    for run in runs {
+        let end = pos + run.len;
+        let cuts = [
+            pos,
+            range.start.clamp(pos, end),
+            range.end.clamp(pos, end),
+            end,
+        ];
+        for w in cuts.windows(2) {
+            if w[0] < w[1] {
+                let mut part = run.clone();
+                part.len = w[1] - w[0];
+                if range.start <= w[0] && w[1] <= range.end {
+                    part.background_color = Some(bg);
+                }
+                out.push(part);
+            }
+        }
+        pos = end;
+    }
+    out
+}
+
+/// A selectable text: records where it's drawn this frame in the tab's
+/// [`Hits`] and shows a text cursor over it. Links inside keep their hand.
+struct Selectable {
+    child: AnyElement,
+    hit: Option<TextHit>,
+    hits: Hits,
+}
+
+impl Selectable {
+    fn new(child: AnyElement, hit: TextHit, rcx: &RenderCx) -> Self {
+        Self {
+            child,
+            hit: Some(hit),
+            hits: rcx.hits.clone(),
+        }
+    }
+}
+
+impl IntoElement for Selectable {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for Selectable {
+    type RequestLayoutState = ();
+    type PrepaintState = Hitbox;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Hitbox {
+        // Before the child's, so a link's hitbox is on top of it.
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        self.child.prepaint(window, cx);
+        // Only now does the text layout know where it is. Rows that the
+        // list only measures never get here.
+        if let Some(hit) = self.hit.take() {
+            self.hits.borrow_mut().push(hit);
+        }
+        hitbox
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        hitbox: &mut Hitbox,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        // Before the child paints, so a link's pointing hand wins.
+        window.set_cursor_style(CursorStyle::IBeam, hitbox);
+        self.child.paint(window, cx);
+    }
 }
 
 fn checkbox(done: bool, t: &Theme) -> gpui::Div {
@@ -763,7 +969,7 @@ fn rich_text(
     weight: FontWeight,
     color: Hsla,
     rcx: &RenderCx,
-    ids: &mut IdGen,
+    c: &mut Cx,
 ) -> AnyElement {
     let t = &rcx.theme;
     let mut runs = Vec::with_capacity(rt.spans.len() + 1);
@@ -812,21 +1018,25 @@ fn rich_text(
         runs.push(plain(rt.text.len() - pos));
     }
 
-    let styled = StyledText::new(SharedString::from(rt.text.clone())).with_runs(runs);
+    let (styled, hit) = selectable(SharedString::from(rt.text.clone()), runs, 0, rcx, c);
     if rt.links.is_empty() {
-        return styled.into_any_element();
+        return Selectable::new(styled.into_any_element(), hit, rcx).into_any_element();
     }
     let (ranges, link_ids) = rt.link_ranges();
     let links = rt.links.clone();
     let viewer = rcx.viewer.clone();
     let base = rcx.base_dir.clone();
-    InteractiveText::new(ids.next(), styled)
-        .on_click(ranges, move |ix, window, cx| {
+    let text =
+        InteractiveText::new(c.ids.next(), styled).on_click(ranges, move |ix, window, cx| {
+            // Dragging across a link to select text doesn't follow it.
+            if viewer.upgrade().is_some_and(|v| v.read(cx).has_selection()) {
+                return;
+            }
             if let Some(link) = link_ids.get(ix).and_then(|i| links.get(*i as usize)) {
                 follow_link(&viewer, &base, link, window, cx);
             }
-        })
-        .into_any_element()
+        });
+    Selectable::new(text.into_any_element(), hit, rcx).into_any_element()
 }
 
 /// What clicking a span with `link` does: a URL is routed by

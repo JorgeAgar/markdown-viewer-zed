@@ -657,8 +657,42 @@ impl Render for DocRows {
     }
 }
 
+/// The texts a frame drew, by selection key, with the chunks of a split
+/// code block joined back together in order.
+fn drawn_texts(hits: &render::Hits) -> Vec<(selection::Key, String)> {
+    let mut drawn: Vec<_> = hits
+        .borrow()
+        .iter()
+        .map(|h| (h.key.clone(), h.base, h.text.to_string()))
+        .collect();
+    drawn.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+    let mut out: Vec<(selection::Key, String)> = Vec::new();
+    for (key, base, text) in drawn {
+        match out.last_mut() {
+            Some((k, t)) if *k == key => {
+                assert_eq!(base, t.len(), "chunks of {key:?} must follow each other");
+                t.push_str(&text);
+            }
+            _ => {
+                assert_eq!(base, 0, "{key:?} must start at its beginning");
+                out.push((key, text));
+            }
+        }
+    }
+    out
+}
+
+/// Every selectable text of `doc`, as copying sees it.
+fn document_texts(doc: &Document) -> Vec<(selection::Key, String)> {
+    selection::pieces(doc)
+        .into_iter()
+        .map(|p| (p.key, p.text.to_owned()))
+        .collect()
+}
+
 /// Lays out and paints every block of every document with both themes (the
-/// test window is always light).
+/// test window is always light). Every text is drawn under the key
+/// copying gives it, so what's highlighted is what's copied.
 #[test]
 fn draws_every_document_in_both_themes() {
     let (v, cx) = open(vec![]);
@@ -666,7 +700,9 @@ fn draws_every_document_in_both_themes() {
     for (path, src) in example_docs() {
         let doc = Arc::new(markdown::parse(&src));
         let doc_rows = Arc::new(Rows::from_document(&doc));
-        for theme in [Theme::light(), Theme::dark()] {
+        // Dark draws everything selected, so every text is highlighted.
+        for (theme, select) in [(Theme::light(), false), (Theme::dark(), true)] {
+            let hits = render::Hits::default();
             let rcx = RenderCx {
                 theme,
                 ui_font: fonts().ui,
@@ -675,6 +711,11 @@ fn draws_every_document_in_both_themes() {
                 viewer: weak.clone(),
                 code_scroll: Default::default(),
                 shown: Default::default(),
+                selection: select
+                    .then(|| selection::select_all(&doc))
+                    .flatten()
+                    .map(Rc::new),
+                hits: hits.clone(),
             };
             let rows = cx.new(|_| DocRows {
                 doc: doc.clone(),
@@ -683,6 +724,7 @@ fn draws_every_document_in_both_themes() {
             });
             // Twice: placeholders first, then the finished images.
             for _ in 0..2 {
+                hits.borrow_mut().clear();
                 cx.draw(
                     point(px(0.), px(0.)),
                     size(
@@ -693,6 +735,7 @@ fn draws_every_document_in_both_themes() {
                 );
                 cx.run_until_parked();
             }
+            assert_eq!(drawn_texts(&hits), document_texts(&doc), "{path:?}");
         }
     }
     // The images were rendered and drawn: the math and diagram blocks of
@@ -1330,6 +1373,8 @@ fn draws_split_large_code_quotes_and_header_only_table_in_both_themes() {
             viewer: weak.clone(),
             code_scroll: Default::default(),
             shown: Default::default(),
+            selection: None,
+            hits: Default::default(),
         };
         let rows = cx.new(|_| DocRows {
             doc: doc.clone(),
@@ -3496,6 +3541,8 @@ fn animated_images_advance_past_their_first_frame() {
                 viewer: WeakEntity::new_invalid(),
                 code_scroll: Default::default(),
                 shown: Default::default(),
+                selection: None,
+                hits: Default::default(),
             },
         },
         cache: cx.new(|_| OneImage(image)),
@@ -3632,4 +3679,188 @@ fn switching_or_reloading_from_animated_gif_to_static_png_does_not_panic() {
             .map(|b| f32::from(b.size.height))
     });
     assert_eq!(reloaded_h, Some(32. + 20. + 16.));
+}
+
+/// The window point over byte `offset` of the drawn text at selection key
+/// `key`: inside the character that starts there, at mid-line.
+fn text_point(
+    v: &Entity<Viewer>,
+    cx: &mut VisualTestContext,
+    key: &[u32],
+    offset: usize,
+) -> gpui::Point<Pixels> {
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let tab = v.read(cx).tabs.active().unwrap();
+        let hits = tab.hits.borrow();
+        let hit = hits
+            .iter()
+            .find(|h| h.key.0 == key && h.base <= offset && offset <= h.base + h.text.len())
+            .unwrap_or_else(|| panic!("no text drawn at {key:?}"));
+        let p = hit.layout.position_for_index(offset - hit.base).unwrap();
+        point(p.x + px(1.), p.y + hit.layout.line_height() / 2.)
+    })
+}
+
+fn drag(cx: &mut VisualTestContext, from: gpui::Point<Pixels>, to: gpui::Point<Pixels>) {
+    cx.simulate_mouse_down(from, MouseButton::Left, Default::default());
+    cx.simulate_mouse_move(to, MouseButton::Left, Default::default());
+    cx.simulate_mouse_up(to, MouseButton::Left, Default::default());
+    cx.run_until_parked();
+}
+
+fn clipboard(cx: &mut VisualTestContext) -> Option<String> {
+    cx.read_from_clipboard().and_then(|c| c.text())
+}
+
+fn selected(v: &Entity<Viewer>, cx: &mut VisualTestContext) -> Option<String> {
+    cx.update(|_, cx| v.read(cx).selected_text())
+}
+
+#[test]
+fn dragging_selects_text_across_blocks_and_copies_it() {
+    // Issue #70: the rendered text couldn't be selected or copied.
+    let src = "# Title\n\nFirst paragraph with [a link](#end).\n\n\
+               | a | b |\n|---|---|\n| c | d |\n\n```\nlet x = 1;\n```\n\n\
+               Last words.\n\n";
+    let filler = "Filler paragraph.\n\n".repeat(60);
+    let src = format!("{src}{filler}# End\n");
+    let (v, cx) = open(vec![(PathBuf::from("/x/sel.md"), parsed(&src))]);
+    cx.run_until_parked();
+
+    // From inside the first paragraph to inside the code block, through a
+    // table, then back to front: the same text either way.
+    let from = text_point(&v, cx, &[1], 6);
+    let to = text_point(&v, cx, &[3], 5);
+    drag(cx, from, to);
+    let want = "paragraph with a link.\n\na\tb\nc\td\n\nlet x";
+    assert_eq!(selected(&v, cx).as_deref(), Some(want));
+    cx.dispatch_action(CopySelection);
+    assert_eq!(clipboard(cx).as_deref(), Some(want));
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    assert_eq!(
+        cx.update(|_, cx| cx.read_from_primary().and_then(|c| c.text()))
+            .as_deref(),
+        Some(want)
+    );
+    drag(cx, to, from);
+    assert_eq!(selected(&v, cx).as_deref(), Some(want));
+
+    // A plain click clears it; copying then leaves the clipboard alone.
+    let elsewhere = text_point(&v, cx, &[4], 2);
+    cx.simulate_click(elsewhere, Default::default());
+    cx.run_until_parked();
+    assert_eq!(selected(&v, cx), None);
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("kept".into()));
+    cx.dispatch_action(CopySelection);
+    assert_eq!(clipboard(cx).as_deref(), Some("kept"));
+
+    // Dragging within a link selects; it doesn't follow the link (GPUI
+    // reports a click when the button goes down and up on the same link).
+    let link = text_point(&v, cx, &[1], 23);
+    let link_end = text_point(&v, cx, &[1], 26);
+    drag(cx, link, link_end);
+    assert_eq!(selected(&v, cx).as_deref(), Some("lin"));
+    assert_eq!(scroll_top(&v, cx), (0, 0.));
+    // A click on it still follows it.
+    cx.simulate_click(link, Default::default());
+    cx.run_until_parked();
+    assert_ne!(scroll_top(&v, cx), (0, 0.));
+    assert_eq!(selected(&v, cx), None);
+}
+
+#[test]
+fn double_and_triple_clicks_select_words_and_lines() {
+    let src = "Some words_here, more.\n\n```\nfirst line\nsecond line\n```\n";
+    let (v, cx) = open(vec![(PathBuf::from("/x/sel.md"), parsed(src))]);
+    let click = |cx: &mut VisualTestContext, p, count| {
+        cx.simulate_event(MouseDownEvent {
+            position: p,
+            modifiers: Default::default(),
+            button: MouseButton::Left,
+            click_count: count,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            position: p,
+            modifiers: Default::default(),
+            button: MouseButton::Left,
+            click_count: count,
+        });
+        cx.run_until_parked();
+    };
+    let word = text_point(&v, cx, &[0], 8);
+    click(cx, word, 2);
+    assert_eq!(selected(&v, cx).as_deref(), Some("words_here"));
+    let line = text_point(&v, cx, &[1], 13);
+    click(cx, line, 3);
+    assert_eq!(selected(&v, cx).as_deref(), Some("second line"));
+    // Shift+click extends from where the selection started.
+    let start = text_point(&v, cx, &[0], 5);
+    click(cx, start, 1);
+    let end = text_point(&v, cx, &[1], 5);
+    cx.simulate_click(
+        end,
+        gpui::Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+    );
+    cx.run_until_parked();
+    assert_eq!(
+        selected(&v, cx).as_deref(),
+        Some("words_here, more.\n\nfirst")
+    );
+}
+
+#[test]
+fn select_all_escape_reload_and_the_context_menu() {
+    let src = "# Title\n\n- one\n- two\n\nEnd.\n";
+    let (v, cx) = open(vec![(PathBuf::from("/x/sel.md"), parsed(src))]);
+    cx.run_until_parked();
+    cx.dispatch_action(SelectAll);
+    assert_eq!(
+        selected(&v, cx).as_deref(),
+        Some("Title\n\none\ntwo\n\nEnd.")
+    );
+    // Escape clears the selection.
+    cx.dispatch_action(Cancel);
+    assert_eq!(selected(&v, cx), None);
+
+    // A right click opens the menu; Copy is there once text is selected.
+    cx.dispatch_action(SelectAll);
+    let p = text_point(&v, cx, &[2], 1);
+    cx.simulate_mouse_down(p, MouseButton::Right, Default::default());
+    cx.simulate_mouse_up(p, MouseButton::Right, Default::default());
+    cx.run_until_parked();
+    let copy = cx.debug_bounds("menu-copy").expect("the menu shows Copy");
+    cx.simulate_click(copy.center(), Default::default());
+    cx.run_until_parked();
+    assert_eq!(clipboard(cx).as_deref(), Some("Title\n\none\ntwo\n\nEnd."));
+    // The click went to the menu, which closed, and kept the selection.
+    assert!(cx.update(|_, cx| v.read(cx).menu.is_none()));
+    assert!(selected(&v, cx).is_some());
+    // Escape closes an open menu before it clears the selection.
+    cx.simulate_mouse_down(p, MouseButton::Right, Default::default());
+    cx.run_until_parked();
+    cx.dispatch_action(Cancel);
+    assert!(cx.update(|_, cx| v.read(cx).menu.is_none()));
+    assert!(selected(&v, cx).is_some());
+    // A click elsewhere closes it too.
+    cx.simulate_mouse_down(p, MouseButton::Right, Default::default());
+    cx.run_until_parked();
+    let elsewhere = text_point(&v, cx, &[0], 1);
+    cx.simulate_click(elsewhere, Default::default());
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| v.read(cx).menu.is_none()));
+
+    // A reload drops the selection, whose positions may be stale.
+    cx.dispatch_action(SelectAll);
+    cx.update(|_, cx| {
+        v.update(cx, |this, cx| {
+            this.tabs.active_mut().unwrap().replace(parsed("# New\n"));
+            cx.notify();
+        })
+    });
+    assert_eq!(selected(&v, cx), None);
 }

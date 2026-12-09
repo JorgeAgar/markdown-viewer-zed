@@ -208,6 +208,8 @@ children. Everything it needs comes from `RenderCx`, which is cheap to clone:
 | `viewer` | `WeakEntity<Viewer>`, so clicking a link can open tabs or scroll |
 | `code_scroll` | The tab's `CodeScrollMap`: one shared `ScrollHandle` and width per split code block |
 | `shown` | The tab's `graphics::ShownMap`: the last image of each math and diagram block, kept on screen while an edited one renders |
+| `selection` | The tab's `Selection`, when it covers any text, so the selected part of each text is highlighted |
+| `hits` | The tab's `render::Hits`: every text drawn this frame, for finding the one under the mouse |
 
 ### Text with inline styles
 
@@ -226,13 +228,68 @@ calls `StyledText::with_runs`. If the text contains links, it's wrapped in
 document have many rows). Code blocks also take ids from it, because horizontal
 scrolling needs one.
 
+### Text selection
+
+Every heading, paragraph, table cell and code block is selectable, across
+rows. A position (`selection::Pos`) is a byte offset into one text, named by
+its `selection::Key`: the path of indexes from the top-level block down to
+it (a list item, quote or footnote child adds its index, a table cell adds
+the table row and cell). Keys compare in reading order, so a `Selection`
+covers everything between its two ends, including rows that aren't drawn.
+A code block split into chunks keeps one key, and offsets count from the
+start of its code. Images, diagrams, display math, list markers and callout
+titles aren't text.
+
+```mermaid
+flowchart LR
+    R["render_row: builds each text's Key<br/>(Cx::path)"] --> S["selectable(): highlight runs<br/>in the Selection"]
+    S --> E["Selectable element: prepaint pushes<br/>TextHit {key, base, text, layout}"]
+    E --> H["Tab::hits (this frame)"]
+    M["mouse down / move"] --> T["viewer::text_at: selection::pick<br/>+ TextLayout::index_for_position"]
+    H --> T
+    T --> P["Pos"] --> SEL["Tab::selection"]
+    SEL -->|Ctrl+C| C["selection::copy_text(doc)"]
+```
+
+- **Drawing.** `render.rs` builds each text's key while it walks the row
+  (`Cx::path`, `Cx::at`), and `selectable()` splits the text's runs where the
+  selection starts and ends and gives the selected runs the theme's
+  `selection` background (`highlight_runs`). Inline code loses its own
+  background while selected.
+- **Hit-testing.** Each text is wrapped in a `Selectable` element. Once
+  prepainted, it adds a `TextHit` (key, offset of the chunk, text and its
+  `TextLayout`) to the tab's `Hits`, which the viewer clears before each
+  frame, and sets an I-beam cursor (a link's hand wins over it). Rows the
+  list only measures are never prepainted, so they don't register.
+  `viewer::text_at` keeps the mouse inside the document's viewport, then
+  `selection::pick` chooses the text: the one level with the point (the
+  nearest sideways, for table cells), else the end of the one above the
+  gap, else the start of the first. GPUI's `index_for_position` gives the
+  character under the point; `closest_index` moves to the boundary after it
+  past the character's middle. Alignment isn't taken into account, so in a
+  centered or right-aligned table cell the position can be off.
+- **Mouse.** A left click starts a selection, Shift+click extends it, a
+  double click selects a word and a triple click a line (`word_at`,
+  `line_at`). While the button is down, a window-level listener follows the
+  mouse even outside the window (`track_selection`, like the scrollbar
+  thumb). A drag doesn't scroll the document by itself.
+- **Links.** A link's click handler does nothing while text is selected, so
+  dragging across a link doesn't follow it. A plain click leaves an empty
+  selection, so the link works.
+- **Copying.** `selection::copy_text` reads the document, not the screen:
+  `selection::pieces` lists every text in reading order, and the selected
+  parts are joined by what separates them (a tab between table cells, a
+  newline between table rows and list items, a blank line between other
+  blocks), taken from the innermost container both texts share. A reload
+  clears the selection, since its keys may point elsewhere.
+
 ### Syntax highlighting
 
 `crates/mdview-core/src/highlight.rs` is a set of small hand-written lexers, not a grammar
 engine: a generic lexer configured per language (keywords, types, comment and
 string syntax, and a few flags such as "capitalized words are types"), plus
 line-based lexers for shell sessions, diffs, HTML/XML and YAML/TOML/INI. It
-returns sorted `Highlight { range, tok }` spans, which `render::code_text`
+returns sorted `Highlight { range, tok }` spans, which `render::code_runs`
 turns into `TextRun`s colored by `Theme::token`.
 
 It runs inside `markdown::parse`, so code is already colored in the first frame
@@ -432,4 +489,4 @@ Example: definition lists (`Options::ENABLE_DEFINITION_LIST`).
 ## Known gaps
 
 These are tracked in [roadmap.md](roadmap.md#rendering): raw
-HTML, text selection, and real typesetting for inline math.
+HTML and real typesetting for inline math.

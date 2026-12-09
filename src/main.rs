@@ -16,6 +16,7 @@ mod platform;
 mod render;
 mod rows;
 mod scroll;
+mod selection;
 mod tabs;
 #[cfg(test)]
 mod test_util;
@@ -34,8 +35,8 @@ use gpui::{
 use mdview_core::{highlight, markdown};
 
 use viewer::{
-    Bottom, CloseTab, Fonts, NextTab, Open, PageDown, PageUp, PrevTab, Quit, Reload, ScrollDown,
-    ScrollUp, Top, Viewer,
+    Bottom, Cancel, CloseTab, CopySelection, Fonts, NextTab, Open, PageDown, PageUp, PrevTab, Quit,
+    Reload, ScrollDown, ScrollUp, SelectAll, Top, Viewer,
 };
 
 /// Process start, for `MDVIEW_TRACE_STARTUP=1`.
@@ -101,6 +102,9 @@ fn main() {
             KeyBinding::new("g", Top, Some("Viewer")),
             KeyBinding::new("end", Bottom, Some("Viewer")),
             KeyBinding::new("shift-g", Bottom, Some("Viewer")),
+            KeyBinding::new("ctrl-c", CopySelection, Some("Viewer")),
+            KeyBinding::new("ctrl-a", SelectAll, Some("Viewer")),
+            KeyBinding::new("escape", Cancel, Some("Viewer")),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
         #[cfg(not(target_os = "macos"))]

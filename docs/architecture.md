@@ -14,6 +14,7 @@
 │   ├── render.rs      Block model + rows → GPUI elements; link handling
 │   ├── rows.rs        `Rows`: splits large top-level blocks into virtualized list rows, and finds the scroll row again after a reload (GUI-free, unit-tested)
 │   ├── scroll.rs      Smooth wheel glides, touchpad flings, scrollbar geometry (GUI-free, unit-tested)
+│   ├── selection.rs   Text selection: positions in reading order, hit-testing rules, copied text (GUI-free, unit-tested)
 │   ├── http.rs        Lazy HTTP(S) image transport on the blocking pool
 │   ├── links.rs       Link routing (`classify_link`), percent-decoding, anchor and footnote lookup (GUI-free)
 │   └── theme.rs       Light and dark palettes
@@ -48,6 +49,7 @@ flowchart TD
     render["render.rs<br/>render_row() → AnyElement"]
     rows["rows.rs<br/>Rows::from_document()"]
     scroll["scroll.rs<br/>Motion, thumb(), locate()"]
+    selection["selection.rs<br/>Selection, pick(), copy_text()"]
     links["links.rs<br/>classify_link() → LinkTarget<br/>heading_place(), footnote_place() → Place"]
     theme["theme.rs<br/>Theme"]
     gpui[("crates/gpui<br/>GPUI (vendored)")]
@@ -65,6 +67,9 @@ flowchart TD
     viewer --> markdown
     viewer --> rows
     viewer --> scroll
+    viewer --> selection
+    render --> selection
+    selection --> markdown
     viewer --> render
     viewer --> theme
     rows --> markdown
@@ -182,6 +187,8 @@ classDiagram
         window_title: SharedString
         last_open_dir: Option~PathBuf~
         thumb_drag: Option~ThumbDrag~  scrollbar thumb being dragged
+        selecting: Option~u64~  tab whose text the mouse is selecting
+        menu: Option~Point~  where the context menu is open
     }
     class Tab {
         path: PathBuf  canonical
@@ -195,6 +202,8 @@ classDiagram
         list: ListState  scroll + measured heights
         scroll_rest: f32  rest of a key scroll, either way, for later frames
         motion: Motion  wheel glide or touchpad fling in progress
+        selection: Option~Selection~  cleared on reload
+        hits: Hits  texts the last frame drew, for the mouse
     }
     class Tabs~T~ {
         items: Vec~T~

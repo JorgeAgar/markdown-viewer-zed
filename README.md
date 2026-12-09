@@ -31,16 +31,27 @@ cargo build --release
 | `Ctrl+PgDn` / `Ctrl+PgUp`            | Next / previous tab                       |
 | `Ctrl+R` / `F5`                      | Reload                                    |
 | `Ctrl+Q`                             | Quit                                      |
+| `Ctrl+C` / `Ctrl+A`                  | Copy the selected text / select all       |
+| `Esc`                                | Close the context menu, or clear the selection |
 | `↑ ↓` `j k` `PgUp PgDn` `Space` `Shift+Space` `Home End` `g G` | Scroll        |
 | `Cmd+O` / `Cmd+W` (macOS)          | Open files / close tab                    |
 | `Cmd+R` / `Cmd+Q` (macOS)          | Reload / quit                             |
 | `Cmd+Shift+]` / `Cmd+Shift+[` (macOS) | Next / previous tab                     |
+| `Cmd+C` / `Cmd+A` (macOS)          | Copy the selected text / select all       |
 | Middle click on a tab                | Close it                                  |
 
 Scrolling feels like a browser: a mouse wheel step glides smoothly, a touchpad
 swipe keeps going after you lift your fingers and slows down, and a click
 stops it. The scrollbar on the right can be dragged, and a click on its track
 moves a page.
+
+Text can be selected with the mouse, across paragraphs, lists, tables and code
+blocks: drag over it, double-click a word, triple-click a line, or
+Shift+click to extend. `Ctrl+C` copies it as plain text (table cells are
+separated by tabs), and a right click opens a menu with Copy and Select All.
+On Linux the selection is also the primary selection, so a middle click
+pastes it elsewhere. Dragging across a link selects it instead of following
+it.
 
 Code blocks are syntax highlighted, and ```` ```mermaid ```` blocks are drawn
 as diagrams. Math is supported: inline `$…$` becomes Unicode text (`x²`,
@@ -111,6 +122,7 @@ src/viewer.rs    window: tabs, actions, live reload, drag & drop
 src/tabs.rs      the tab list and active tab
 src/links.rs     link routing (anchors, other Markdown files, URLs)
 src/rows.rs      virtualized list rows (splits large tables, lists, code and quotes)
+src/selection.rs text selection: positions in the document, hit-testing, copied text
 src/graphics.rs  display math and Mermaid -> images, rendered in the background and cached
 src/render.rs    block model -> GPUI elements
 src/theme.rs     light/dark palettes (follows the system appearance)
@@ -129,7 +141,6 @@ docs/            documentation for contributors (with diagrams)
 ## Not supported yet
 
 - Raw HTML blocks. They're skipped.
-- Text selection and copy.
 
 Platform integration is isolated under `src/platform/`; Markdown parsing and
 rendering stay shared. Windows uses DirectX and a per-user named pipe; Linux

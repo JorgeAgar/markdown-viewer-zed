@@ -28,8 +28,8 @@ pub fn configure(
 
 #[cfg(target_os = "macos")]
 pub fn install_menus(cx: &mut gpui::App) {
-    use crate::viewer::{CloseTab, NextTab, Open, PrevTab, Quit, Reload};
-    use gpui::{KeyBinding, Menu, MenuItem, SystemMenuType};
+    use crate::viewer::{CloseTab, CopySelection, NextTab, Open, PrevTab, Quit, Reload, SelectAll};
+    use gpui::{KeyBinding, Menu, MenuItem, OsAction, SystemMenuType};
     cx.bind_keys([
         KeyBinding::new("cmd-o", Open, None),
         KeyBinding::new("cmd-w", CloseTab, None),
@@ -37,6 +37,8 @@ pub fn install_menus(cx: &mut gpui::App) {
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-shift-]", NextTab, None),
         KeyBinding::new("cmd-shift-[", PrevTab, None),
+        KeyBinding::new("cmd-c", CopySelection, Some("Viewer")),
+        KeyBinding::new("cmd-a", SelectAll, Some("Viewer")),
     ]);
     cx.set_menus(vec![
         Menu {
@@ -52,6 +54,13 @@ pub fn install_menus(cx: &mut gpui::App) {
             items: vec![
                 MenuItem::action("Open…", Open),
                 MenuItem::action("Close Tab", CloseTab),
+            ],
+        },
+        Menu {
+            name: "Edit".into(),
+            items: vec![
+                MenuItem::os_action("Copy", CopySelection, OsAction::Copy),
+                MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
             ],
         },
         Menu {
