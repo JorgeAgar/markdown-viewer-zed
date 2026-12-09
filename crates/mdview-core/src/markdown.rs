@@ -165,6 +165,9 @@ impl RichText {
 pub struct Image {
     pub url: String,
     pub alt: String,
+    /// The destination of the link around the image (`[![alt](url)](link)`),
+    /// as in `RichText::links`.
+    pub link: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -539,10 +542,16 @@ impl<'a> P<'a> {
     /// non-inline event, or at display math when `split_display` is set.
     /// Starts with the formatting in `open` and leaves what's still open at
     /// the end there, for the text after the display math.
-    fn inlines(&mut self, split_display: bool, open: &mut Open) -> (RichText, Vec<Image>) {
+    ///
+    /// The images come back only when they are all the content shows
+    /// (besides whitespace): images, each maybe inside a link whose text is
+    /// only that image. Any other text, link text or footnote reference
+    /// means `None`, and the images stay in `RichText` as their fallbacks.
+    fn inlines(&mut self, split_display: bool, open: &mut Open) -> (RichText, Option<Vec<Image>>) {
         let mut rich = RichText::default();
         let mut images = Vec::new();
-        // Whether anything visible besides images appeared in this segment.
+        // Visible content other than images: text (in a link or not), code,
+        // math, footnote references, task markers.
         let mut other = false;
         let Open {
             mut style,
@@ -677,6 +686,10 @@ impl<'a> P<'a> {
                     image = Some(Image {
                         url: cow(dest_url),
                         alt: String::new(),
+                        link: match target.as_ref() {
+                            Some(Link::Url(u)) => Some(u.clone()),
+                            _ => None,
+                        },
                     });
                 }
                 _ => {}
@@ -687,7 +700,8 @@ impl<'a> P<'a> {
             counts,
             link: target,
         };
-        (rich, if other { Vec::new() } else { images })
+        let images = (!images.is_empty() && !other).then_some(images);
+        (rich, images)
     }
 }
 
@@ -773,8 +787,10 @@ fn cow(s: CowStr) -> String {
     s.to_string()
 }
 
-fn push_paragraph(out: &mut Vec<Block>, mut rich: RichText, images: Vec<Image>) {
-    if !images.is_empty() {
+/// `images` is `Some` when the paragraph is made only of images (see
+/// `P::inlines`): it becomes an image block.
+fn push_paragraph(out: &mut Vec<Block>, mut rich: RichText, images: Option<Vec<Image>>) {
+    if let Some(images) = images {
         out.push(Block::Images(images));
         return;
     }
@@ -1091,6 +1107,105 @@ mod tests {
         };
         assert_eq!(p.text, "see [a b] [c] d");
         assert_eq!(links(p), ["i.png", "u"]);
+    }
+
+    #[test]
+    fn images_next_to_links_or_footnotes_stay_a_paragraph() {
+        // Image fallbacks are links too, so a paragraph of images and links
+        // (or footnote references) used to become an image block and drop
+        // the links.
+        for (src, text, links) in [
+            (
+                "[Docs](https://example.com) ![logo](logo.png)",
+                "Docs [logo]",
+                vec![
+                    Link::Url("https://example.com".into()),
+                    Link::Url("logo.png".into()),
+                ],
+            ),
+            (
+                "![icon](icon.png) [Click here](page.md)",
+                "[icon] Click here",
+                vec![Link::Url("icon.png".into()), Link::Url("page.md".into())],
+            ),
+            (
+                "![fig](fig.png)[^1]\n\n[^1]: Note.",
+                "[fig][1]",
+                vec![Link::Url("fig.png".into()), Link::Footnote("1".into())],
+            ),
+            (
+                "![a](a.png) <me@x.y>",
+                "[a] me@x.y",
+                vec![Link::Url("a.png".into()), Link::Url("mailto:me@x.y".into())],
+            ),
+            (
+                "![a](a.png) `code`",
+                "[a] code",
+                vec![Link::Url("a.png".into())],
+            ),
+            ("![a](a.png) $x$", "[a] x", vec![Link::Url("a.png".into())]),
+            (
+                "[![a](a.png) more](u)",
+                "[a] more",
+                vec![Link::Url("u".into())],
+            ),
+        ] {
+            let doc = parse(src);
+            let Block::Paragraph(p) = &doc.blocks[0] else {
+                panic!("{src:?}: expected a paragraph, got {:?}", doc.blocks[0])
+            };
+            assert_eq!(p.text, text, "{src:?}");
+            assert_eq!(p.links, links, "{src:?}");
+        }
+        // Images alone, linked or not, with whitespace, emphasis or empty
+        // link text around them, are still an image block.
+        for src in [
+            "![a](a.png) ![b](b.png)",
+            "[![a](a.png)](u)",
+            "[![a](a.png)](u) [![b](b.png)](v)\n![c](c.png)",
+            "*![a](a.png)* [ ](u)",
+        ] {
+            let doc = parse(src);
+            assert!(
+                matches!(&doc.blocks[..], [Block::Images(_)]),
+                "{src:?}: {:?}",
+                doc.blocks
+            );
+        }
+    }
+
+    #[test]
+    fn linked_images_keep_their_link() {
+        let doc = parse(
+            "[![Logo](logo.png)](docs.md)\n\n\
+             [![A](a.svg)](https://a.example) [![B](b.svg)](https://b.example) ![C](c.png)\n\n\
+             [![M](m.png)](<me@x.y>)\n\n\
+             [![N ![nested](n2.png)](n.png)](#top)",
+        );
+        let images: Vec<Vec<(&str, Option<&str>)>> = doc
+            .blocks
+            .iter()
+            .map(|b| match b {
+                Block::Images(imgs) => imgs
+                    .iter()
+                    .map(|i| (i.url.as_str(), i.link.as_deref()))
+                    .collect(),
+                other => panic!("expected only images, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            images,
+            [
+                &[("logo.png", Some("docs.md"))][..],
+                &[
+                    ("a.svg", Some("https://a.example")),
+                    ("b.svg", Some("https://b.example")),
+                    ("c.png", None),
+                ],
+                &[("m.png", Some("me@x.y"))],
+                &[("n.png", Some("#top"))],
+            ]
+        );
     }
 
     #[test]
@@ -1414,5 +1529,17 @@ mod tests {
         };
         assert_eq!(after.text, "[alt] after");
         assert_eq!(after.links, [Link::Url("other.md".into())]);
+    }
+
+    #[test]
+    fn invisible_inline_math_or_blank_code_does_not_suppress_standalone_image() {
+        for src in ["![alt](logo.png) $\\relax$", "![alt](logo.png) ` `"] {
+            let doc = parse(src);
+            assert!(
+                matches!(&doc.blocks[..], [Block::Images(imgs)] if imgs.len() == 1 && imgs[0].url == "logo.png"),
+                "{src:?}: {:?}",
+                doc.blocks
+            );
+        }
     }
 }
