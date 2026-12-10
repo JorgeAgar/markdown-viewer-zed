@@ -8,20 +8,22 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, App, Context, DispatchPhase, ExternalPaths, FocusHandle, Focusable, FontWeight,
-    InteractiveElement, IntoElement, ListAlignment, ListOffset, ListState, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions, Render,
-    ScrollDelta, ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, TouchPhase,
-    Window, actions, canvas, div, list, prelude::FluentBuilder, px,
+    AnyElement, App, Bounds, ClipboardItem, Context, DispatchPhase, ExternalPaths, FocusHandle,
+    Focusable, FontWeight, InteractiveElement, IntoElement, ListAlignment, ListOffset, ListState,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions,
+    Pixels, Point, Render, ScrollDelta, ScrollWheelEvent, SharedString, StatefulInteractiveElement,
+    Styled, TextLayout, TouchPhase, Window, actions, anchored, canvas, deferred, div, list, point,
+    prelude::FluentBuilder, px,
 };
 
 use crate::{
     graphics::ShownMap,
     links,
     markdown::{self, Block, Document},
-    render::{self, CodeScrollMap, RenderCx},
+    render::{self, CodeScrollMap, Hits, RenderCx, TextHit},
     rows::{Place, Rows},
     scroll::{self, Measured, Motion, Room, Thumb},
+    selection::{self, Pos, Selection, Snap},
     tabs::Tabs,
     theme::Theme,
 };
@@ -29,8 +31,21 @@ use crate::{
 actions!(
     mdview,
     [
-        Open, CloseTab, NextTab, PrevTab, Reload, Quit, ScrollUp, ScrollDown, PageUp, PageDown,
-        Top, Bottom
+        Open,
+        CloseTab,
+        NextTab,
+        PrevTab,
+        Reload,
+        Quit,
+        ScrollUp,
+        ScrollDown,
+        PageUp,
+        PageDown,
+        Top,
+        Bottom,
+        CopySelection,
+        SelectAll,
+        Cancel
     ]
 );
 
@@ -157,6 +172,11 @@ struct Tab {
     scroll_rest: f32,
     /// Smooth wheel scrolling and touchpad flings.
     motion: Motion,
+    /// Selected text, if any. Cleared when the document is replaced, since
+    /// its positions may point elsewhere then.
+    selection: Option<Selection>,
+    /// The texts the last frame drew, for finding the one under the mouse.
+    hits: Hits,
 }
 
 impl Tab {
@@ -185,6 +205,8 @@ impl Tab {
             list,
             scroll_rest: 0.,
             motion: Motion::default(),
+            selection: None,
+            hits: Hits::default(),
         }
     }
 
@@ -375,6 +397,7 @@ impl Tab {
         // A glide would move before the new rows are laid out (all 0 px).
         self.motion.stop();
         self.code_scroll.borrow_mut().clear();
+        self.selection = None;
         self.shown.borrow_mut().carry_over(&self.doc, &doc);
         self.doc_id = next_id();
         self.rows = rows;
@@ -463,6 +486,78 @@ fn error_doc(path: &Path, err: &str) -> Document {
     ))
 }
 
+/// A text position under the mouse, and the drawn text it's in.
+struct TextAt {
+    pos: Pos,
+    /// The drawn text, which starts `base` bytes into the one at `pos.key`.
+    text: SharedString,
+    base: usize,
+}
+
+/// The text position under `position`, from the texts the last frame drew
+/// (`hits`). The point is kept inside the document's `viewport` first, so
+/// dragging past its edge selects up to what's visible there.
+fn text_at(hits: &[TextHit], viewport: Bounds<Pixels>, position: Point<Pixels>) -> Option<TextAt> {
+    if viewport.size.height <= px(1.) {
+        return None;
+    }
+    let y = selection::clamp_to_view(
+        f32::from(position.y),
+        f32::from(viewport.top()),
+        f32::from(viewport.bottom()),
+    );
+    let p = point(position.x, px(y));
+    let mut order: Vec<&TextHit> = hits.iter().collect();
+    order.sort_by(|a, b| (&a.key, a.base).cmp(&(&b.key, b.base)));
+    let rects: Vec<selection::Rect> = order
+        .iter()
+        .map(|h| {
+            let b = h.layout.bounds();
+            selection::Rect {
+                left: f32::from(b.left()),
+                top: f32::from(b.top()),
+                right: f32::from(b.right()),
+                bottom: f32::from(b.bottom()),
+            }
+        })
+        .collect();
+    let (ix, snap) = selection::pick(&rects, f32::from(p.x), f32::from(p.y))?;
+    let hit = order[ix];
+    let local = match snap {
+        Snap::Start => 0,
+        Snap::End => hit.text.len(),
+        Snap::Inside => closest_index(&hit.layout, &hit.text, p),
+    };
+    Some(TextAt {
+        pos: Pos {
+            key: hit.key.clone(),
+            offset: hit.base + local,
+        },
+        text: hit.text.clone(),
+        base: hit.base,
+    })
+}
+
+/// The character boundary of `text` nearest to `p`: GPUI's lookup gives
+/// the start of the character under the point, which is the wrong side
+/// past its middle.
+fn closest_index(layout: &TextLayout, text: &str, p: Point<Pixels>) -> usize {
+    match layout.index_for_position(p) {
+        Err(i) => selection::floor_boundary(text, i),
+        Ok(i) => {
+            let i = selection::floor_boundary(text, i);
+            let next = selection::next_boundary(text, i);
+            match (
+                layout.position_for_index(i),
+                layout.position_for_index(next),
+            ) {
+                (Some(a), Some(b)) if a.y == b.y && b.x - p.x < p.x - a.x => next,
+                _ => i,
+            }
+        }
+    }
+}
+
 pub struct Fonts {
     pub ui: SharedString,
     pub mono: SharedString,
@@ -518,6 +613,10 @@ pub struct Viewer {
     last_open_dir: Option<PathBuf>,
     traced_startup: bool,
     thumb_drag: Option<ThumbDrag>,
+    /// `Tab::id` of the tab whose text is being selected with the mouse.
+    selecting: Option<u64>,
+    /// Where the context menu is open, in window coordinates.
+    menu: Option<Point<Pixels>>,
 }
 
 impl Focusable for Viewer {
@@ -559,6 +658,8 @@ impl Viewer {
             last_open_dir: None,
             traced_startup: false,
             thumb_drag: None,
+            selecting: None,
+            menu: None,
         };
         this.add_loaded(loaded);
         this
@@ -915,6 +1016,245 @@ impl Viewer {
         )
     }
 
+    /// True when the active tab has text selected.
+    pub fn has_selection(&self) -> bool {
+        self.tabs
+            .active()
+            .and_then(|t| t.selection.as_ref())
+            .is_some_and(|s| !s.is_empty())
+    }
+
+    /// The selected text of the active tab, if any.
+    fn selected_text(&self) -> Option<String> {
+        let tab = self.tabs.active()?;
+        let sel = tab.selection.as_ref().filter(|s| !s.is_empty())?;
+        Some(selection::copy_text(&tab.doc, sel)).filter(|t| !t.is_empty())
+    }
+
+    fn copy(&self, cx: &mut Context<Self>) {
+        if let Some(text) = self.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    /// On Linux, selected text is also the primary selection, which a
+    /// middle click pastes elsewhere.
+    fn share_primary(&self, cx: &mut Context<Self>) {
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        if let Some(text) = self.selected_text() {
+            cx.write_to_primary(ClipboardItem::new_string(text));
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+        let _ = cx;
+    }
+
+    fn select_all(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.active_mut() {
+            tab.selection = selection::select_all(&tab.doc);
+            self.share_primary(cx);
+            cx.notify();
+        }
+    }
+
+    /// A left click in the document: starts a selection there (or extends
+    /// it, with Shift). A double click selects a word, a triple click a
+    /// line; a click beside any text clears it.
+    fn start_selection(&mut self, e: &MouseDownEvent, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.active_mut() else {
+            return;
+        };
+        let Some(at) = text_at(&tab.hits.borrow(), tab.list.viewport_bounds(), e.position) else {
+            tab.selection = None;
+            cx.notify();
+            return;
+        };
+        let local = at.pos.offset - at.base;
+        let span = |r: std::ops::Range<usize>| Selection {
+            anchor: Pos {
+                key: at.pos.key.clone(),
+                offset: at.base + r.start,
+            },
+            head: Pos {
+                key: at.pos.key.clone(),
+                offset: at.base + r.end,
+            },
+        };
+        tab.selection = Some(match e.click_count {
+            0 | 1 => match tab.selection.take() {
+                Some(old) if e.modifiers.shift => Selection {
+                    anchor: old.anchor,
+                    head: at.pos.clone(),
+                },
+                _ => Selection::caret(at.pos.clone()),
+            },
+            2 => span(selection::word_at(&at.text, local)),
+            _ => span(selection::line_at(&at.text, local)),
+        });
+        // A double or triple click is done; a single one goes on with a drag.
+        self.selecting = (e.click_count <= 1).then_some(tab.id);
+        self.share_primary(cx);
+        cx.notify();
+    }
+
+    /// The mouse moved with the button down: the selection follows it.
+    fn drag_selection(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.active_mut() else {
+            return;
+        };
+        if self.selecting != Some(tab.id) {
+            // The tab was switched or closed during the drag.
+            self.selecting = None;
+            return;
+        }
+        let at = text_at(&tab.hits.borrow(), tab.list.viewport_bounds(), position);
+        if let (Some(at), Some(sel)) = (at, tab.selection.as_mut())
+            && sel.head != at.pos
+        {
+            sel.head = at.pos;
+            cx.notify();
+        }
+    }
+
+    fn end_selection(&mut self, cx: &mut Context<Self>) {
+        if self.selecting.take().is_some() {
+            self.share_primary(cx);
+        }
+    }
+
+    /// While text is selected with the mouse, follows it anywhere, even
+    /// outside the window (a div's listeners only see it over the div).
+    fn track_selection(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.weak_entity();
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let moved = this.clone();
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture {
+                        return;
+                    }
+                    moved
+                        .update(cx, |this, cx| {
+                            if e.pressed_button == Some(MouseButton::Left) {
+                                this.drag_selection(e.position, cx);
+                            } else {
+                                // Released where we didn't see it.
+                                this.end_selection(cx);
+                            }
+                        })
+                        .ok();
+                });
+                let released = this.clone();
+                // Releasing any button ends it.
+                window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        released.update(cx, |this, cx| this.end_selection(cx)).ok();
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
+    }
+
+    /// The context menu: Copy (when text is selected) and Select All. Any
+    /// other click, or Escape, closes it.
+    fn render_menu(
+        &self,
+        at: Point<Pixels>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let shortcut = |key: &str| {
+            if cfg!(target_os = "macos") {
+                format!("⌘{key}")
+            } else {
+                format!("Ctrl+{key}")
+            }
+        };
+        let item = |id: &'static str, label: &'static str, key: String, enabled: bool| {
+            div()
+                .id(id)
+                .mx_1()
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .flex()
+                .justify_between()
+                .gap_6()
+                // A no-op outside tests (GPUI's `test-support`).
+                .debug_selector(move || id.into())
+                .text_color(if enabled { theme.fg } else { theme.muted })
+                .when(enabled, |d| d.hover(|s| s.bg(theme.hover)))
+                .child(label)
+                .child(div().text_color(theme.muted).child(key))
+        };
+        let close_menu = canvas(|_, _, _| {}, {
+            let this = cx.weak_entity();
+            move |_, _, window, _| {
+                // Runs before the document's own listeners, so a right
+                // click elsewhere reopens the menu there.
+                window.on_mouse_event(move |_: &MouseDownEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        this.update(cx, |this, cx| {
+                            this.menu = None;
+                            cx.notify();
+                        })
+                        .ok();
+                    }
+                });
+            }
+        })
+        .absolute()
+        .size_0();
+        let copy = self.has_selection();
+        div().child(close_menu).child(
+            deferred(
+                anchored()
+                    .position(at)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(
+                        div()
+                            .id("context-menu")
+                            .occlude()
+                            .py_1()
+                            .min_w(px(160.))
+                            .bg(theme.bar_bg)
+                            .border_1()
+                            .border_color(theme.border)
+                            .rounded_md()
+                            .shadow_md()
+                            .text_sm()
+                            .child(
+                                item("menu-copy", "Copy", shortcut("C"), copy).when(copy, |d| {
+                                    d.on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.menu = None;
+                                            this.copy(cx);
+                                            cx.notify();
+                                        }),
+                                    )
+                                }),
+                            )
+                            .child(
+                                item("menu-select-all", "Select All", shortcut("A"), true)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.menu = None;
+                                            this.select_all(cx);
+                                        }),
+                                    ),
+                            ),
+                    ),
+            )
+            .with_priority(1),
+        )
+    }
+
     fn page(&self, window: &Window) -> f32 {
         (f32::from(window.viewport_size().height) - 80.).max(100.)
     }
@@ -1076,9 +1416,17 @@ impl Render for Viewer {
             // Its tab was switched away or closed.
             self.thumb_drag = None;
         }
+        if let Some(tab) = self.selecting
+            && self.tabs.active().is_none_or(|t| t.id != tab)
+        {
+            // Its tab was switched away or closed.
+            self.selecting = None;
+        }
         let scrollbar = self.render_scrollbar(viewport, &theme, cx);
         let content = match self.tabs.active() {
             Some(tab) => {
+                // This frame's texts add themselves as they're positioned.
+                tab.hits.borrow_mut().clear();
                 let rcx = RenderCx {
                     theme,
                     ui_font: self.fonts.ui.clone(),
@@ -1087,6 +1435,8 @@ impl Render for Viewer {
                     viewer: cx.weak_entity(),
                     code_scroll: tab.code_scroll.clone(),
                     shown: tab.shown.clone(),
+                    selection: tab.selection.clone().map(std::rc::Rc::new),
+                    hits: tab.hits.clone(),
                 };
                 let doc = tab.doc.clone();
                 let rows = tab.rows.clone();
@@ -1161,6 +1511,17 @@ impl Render for Viewer {
                     cx.notify();
                 }
             }))
+            .on_action(cx.listener(|this, _: &CopySelection, _, cx| this.copy(cx)))
+            .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all(cx)))
+            .on_action(cx.listener(|this, _: &Cancel, _, cx| {
+                // Escape closes the context menu, or else clears the selection.
+                if this.menu.take().is_none()
+                    && let Some(tab) = this.tabs.active_mut()
+                {
+                    tab.selection = None;
+                }
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &Bottom, _, cx| {
                 if let Some(tab) = this.tabs.active_mut() {
                     tab.scroll_to_end();
@@ -1184,10 +1545,20 @@ impl Render for Viewer {
                     )
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, _, _, _| {
+                        cx.listener(|this, e: &MouseDownEvent, _, cx| {
                             // A click stops a glide or fling, like a tap in a browser.
                             if let Some(tab) = this.tabs.active_mut() {
                                 tab.motion.stop();
+                            }
+                            this.start_selection(e, cx);
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                            if !this.tabs.is_empty() {
+                                this.menu = Some(e.position);
+                                cx.notify();
                             }
                         }),
                     )
@@ -1195,7 +1566,11 @@ impl Render for Viewer {
                     .children(scrollbar)
                     .when(self.thumb_drag.is_some(), |d| {
                         d.child(self.track_thumb_drag(cx))
-                    }),
+                    })
+                    .when(self.selecting.is_some(), |d| {
+                        d.child(self.track_selection(cx))
+                    })
+                    .when_some(self.menu, |d, at| d.child(self.render_menu(at, &theme, cx))),
             )
     }
 }

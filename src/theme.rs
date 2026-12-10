@@ -14,6 +14,9 @@ pub struct Theme {
     pub bar_bg: Hsla,
     pub hover: Hsla,
     pub accent: Hsla,
+    /// Background of selected text: the accent, see-through so the text
+    /// and inline code backgrounds still show.
+    pub selection: Hsla,
     pub note: Hsla,
     pub tip: Hsla,
     pub important: Hsla,
@@ -62,6 +65,7 @@ impl Theme {
             bar_bg: c(0x21242b),
             hover: c(0x363c46),
             accent: c(0x74ade8),
+            selection: c(0x74ade8).opacity(0.3),
             note: c(0x74ade8),
             tip: c(0xa1c181),
             important: c(0xb477cf),
@@ -95,6 +99,7 @@ impl Theme {
             bar_bg: c(0xebebec),
             hover: c(0xdfdfe0),
             accent: c(0x5c78e2),
+            selection: c(0x5c78e2).opacity(0.25),
             note: c(0x5c78e2),
             tip: c(0x669f59),
             important: c(0x9f4fc4),

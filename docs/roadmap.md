@@ -13,9 +13,6 @@ open an issue (or ask the maintainer) so the scope gets agreed first.
 
 ## Rendering
 
-- [ ] **Text selection and copy.** GPUI has selection support in Zed's editor
-      crates, but not in plain `StyledText`. This needs a custom element or a
-      selectable-text component.
 - [ ] **Raw HTML.** At least `<img>`, `<br>`, `<details>`, and
       `<p align="center">`, which are common in READMEs.
 - [ ] **Typeset inline math.** Inline `$…$` is Unicode text today. Typesetting
@@ -58,6 +55,8 @@ See [startup.md](startup.md) for the current breakdown.
 - [x] Math: display math typeset with RaTeX in the background, inline math as
       Unicode text
 - [x] Mermaid diagrams (merman), rendered in the background
+- [x] Text selection and copy across blocks (mouse, `Ctrl+C`, `Ctrl+A`, a
+      context menu, and the Linux primary selection)
 - [x] GPUI startup fixes: no double pipeline build, parallel pipelines,
       Vulkan init in parallel with fonts
 - [x] Virtualized splitting of large blocks (tables, lists, large code blocks
