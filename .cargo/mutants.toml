@@ -157,11 +157,25 @@ exclude_re = [
     '''^src/scroll\.rs:209:46: replace < with <= in Motion::tick_within$''',
 
     # Window listeners run once per phase; handling a move or release in the
-    # capture phase instead of the bubble phase does the same once.
-    '''^src/viewer\.rs:819:30: replace == with != in Viewer::track_thumb_drag$''',
-    '''^src/viewer\.rs:836:30: replace == with != in Viewer::track_thumb_drag$''',
+    # capture phase instead of the bubble phase does the same once (as does a
+    # press that closes the context menu).
+    '''^src/viewer\.rs:920:30: replace == with != in Viewer::track_thumb_drag$''',
+    '''^src/viewer\.rs:937:30: replace == with != in Viewer::track_thumb_drag$''',
+    '''^src/viewer\.rs:1133:30: replace == with != in Viewer::track_selection$''',
+    '''^src/viewer\.rs:1150:30: replace == with != in Viewer::track_selection$''',
+    '''^src/viewer\.rs:1198:30: replace == with != in Viewer::render_menu$''',
 
     # A click exactly on the thumb's top edge hits the thumb, which stops the
     # event before the track sees it.
-    '''^src/viewer\.rs:886:44: replace < with <= in Viewer::render_scrollbar$''',
+    '''^src/viewer\.rs:987:44: replace < with <= in Viewer::render_scrollbar$''',
+
+    # A tie: a click exactly halfway across a character is as near to the
+    # boundary before it as to the one after it, so either is right.
+    '''^src/viewer\.rs:554:63: replace < with <= in closest_index$''',
+
+    # Only containers at different depths compete for the separator: a
+    # container at the same depth as the pending one is that same container
+    # (a sibling would come after a shallower parent moved on), so its
+    # separator is the same.
+    '''^src/selection\.rs:122:51: replace < with <= in Walk<'a>::next_child$''',
 ]

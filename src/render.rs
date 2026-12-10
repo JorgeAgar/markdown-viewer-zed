@@ -14,7 +14,7 @@ use gpui::{
     FontFeatures, FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
     InspectorElementId, InteractiveElement, InteractiveText, IntoElement, LayoutId, Length,
     ObjectFit, ParentElement, Pixels, ScrollHandle, SharedString, StatefulInteractiveElement,
-    StrikethroughStyle, Style, Styled, StyledImage, StyledText, TextLayout, TextRun,
+    StrikethroughStyle, Style, Styled, StyledImage, StyledText, TextAlign, TextLayout, TextRun,
     UnderlineStyle, WeakEntity, Window, div, img, prelude::FluentBuilder, px, relative, size,
 };
 
@@ -63,7 +63,7 @@ pub struct RenderCx {
     pub code_scroll: CodeScrollMap,
     /// The tab's last image of each math and diagram block.
     pub shown: ShownMap,
-    /// The tab's selection, when it covers any text.
+    /// The tab's selection, if any.
     pub selection: Option<Rc<Selection>>,
     /// Where this frame draws each selectable text (see [`TextHit`]).
     pub hits: Hits,
@@ -568,15 +568,24 @@ fn table_row(
         .w_full()
         .when(head, |d| d.bg(t.code_bg))
         .children(cells.iter().enumerate().map(|(i, cell)| {
-            let align = aligns.get(i).copied().unwrap_or(Align::None);
+            let align = match aligns.get(i) {
+                Some(Align::Center) => TextAlign::Center,
+                Some(Align::Right) => TextAlign::Right,
+                _ => TextAlign::Left,
+            };
+            // A line between this cell and the one before it.
+            let divider = i > 0;
             div()
                 .flex_1()
                 .min_w_0()
                 .px_3()
                 .py_1p5()
-                .when(i > 0, |d| d.border_l_1().border_color(t.border))
-                .when(align == Align::Center, |d| d.text_center())
-                .when(align == Align::Right, |d| d.text_right())
+                .when(divider, |d| d.border_l_1().border_color(t.border))
+                .text_align(align)
+                // A no-op outside tests (GPUI's `test-support`).
+                .debug_selector(move || {
+                    format!("cell-{i}-{align:?}{}", if divider { "|" } else { "" })
+                })
                 .child(c.at(i, |c| {
                     rich_text(
                         cell,
@@ -607,6 +616,8 @@ fn render_block(block: &Block, rcx: &RenderCx, c: &mut Cx, depth: usize) -> AnyE
             };
             let color = if *level >= 6 { t.muted } else { t.fg };
             div()
+                // A no-op outside tests (GPUI's `test-support`).
+                .debug_selector(move || format!("heading-depth-{depth}"))
                 .w_full()
                 .when(depth == 0, |d| d.pt(px(BASE_SIZE * 0.75)))
                 .text_size(px(BASE_SIZE * size))
@@ -757,19 +768,20 @@ fn code_runs(code: &str, highlights: &[Highlight], rcx: &RenderCx) -> Vec<TextRu
 /// the part of it that starts `base` bytes in.
 fn selectable(
     text: SharedString,
-    mut runs: Vec<TextRun>,
+    runs: Vec<TextRun>,
     base: usize,
     rcx: &RenderCx,
     c: &Cx,
 ) -> (StyledText, TextHit) {
     let key = Key(c.path.clone());
-    if let Some(sel) = &rcx.selection
-        && let Some(r) = sel.range_in(&key, base..base + text.len())
-    {
-        let r = selection::floor_boundary(&text, r.start - base)
-            ..selection::floor_boundary(&text, r.end - base);
-        runs = highlight_runs(runs, r, rcx.theme.selection);
-    }
+    let runs = selected_runs(
+        runs,
+        &text,
+        &key,
+        base,
+        rcx.selection.as_deref(),
+        rcx.theme.selection,
+    );
     let styled = StyledText::new(text.clone()).with_runs(runs);
     let hit = TextHit {
         key,
@@ -778,6 +790,27 @@ fn selectable(
         layout: styled.layout().clone(),
     };
     (styled, hit)
+}
+
+/// The runs of `text` (the text at `key`, or the part of it from `base`)
+/// with the part `sel` covers on the `bg` background.
+fn selected_runs(
+    runs: Vec<TextRun>,
+    text: &str,
+    key: &Key,
+    base: usize,
+    sel: Option<&Selection>,
+    bg: Hsla,
+) -> Vec<TextRun> {
+    match sel.and_then(|s| s.range_in(key, base..base + text.len())) {
+        Some(r) => highlight_runs(
+            runs,
+            selection::floor_boundary(text, r.start - base)
+                ..selection::floor_boundary(text, r.end - base),
+            bg,
+        ),
+        None => runs,
+    }
 }
 
 /// `runs` split where `range` starts and ends, with the runs inside it on
@@ -1276,6 +1309,125 @@ mod image_tests {
                 base.join("n.png"),
                 base.join("a.png"),
             ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+    use crate::selection::Pos;
+
+    /// Runs of the given lengths, each in its own color so a split shows.
+    fn runs(lens: &[usize]) -> Vec<TextRun> {
+        lens.iter()
+            .enumerate()
+            .map(|(i, &len)| TextRun {
+                len,
+                font: gpui::font("Test"),
+                color: gpui::hsla(i as f32 / 10., 0.5, 0.5, 1.),
+                background_color: (i == 1).then(gpui::black),
+                underline: None,
+                strikethrough: None,
+            })
+            .collect()
+    }
+
+    /// Each run as (length, original run index by color, highlighted).
+    fn shape(runs: &[TextRun], bg: Hsla) -> Vec<(usize, usize, bool)> {
+        runs.iter()
+            .map(|r| {
+                (
+                    r.len,
+                    (r.color.h * 10.).round() as usize,
+                    r.background_color == Some(bg),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn highlight_runs_splits_at_the_selection_and_keeps_styles() {
+        let bg = gpui::red();
+        // Inside one run, across runs, at run edges, and covering all.
+        let got = highlight_runs(runs(&[4, 3, 5]), 1..3, bg);
+        assert_eq!(
+            shape(&got, bg),
+            [
+                (1, 0, false),
+                (2, 0, true),
+                (1, 0, false),
+                (3, 1, false),
+                (5, 2, false)
+            ]
+        );
+        let got = highlight_runs(runs(&[4, 3, 5]), 2..9, bg);
+        assert_eq!(
+            shape(&got, bg),
+            [
+                (2, 0, false),
+                (2, 0, true),
+                (3, 1, true),
+                (2, 2, true),
+                (3, 2, false)
+            ]
+        );
+        let got = highlight_runs(runs(&[4, 3, 5]), 4..7, bg);
+        assert_eq!(
+            shape(&got, bg),
+            [(4, 0, false), (3, 1, true), (5, 2, false)]
+        );
+        let got = highlight_runs(runs(&[4, 3, 5]), 0..12, bg);
+        assert_eq!(shape(&got, bg), [(4, 0, true), (3, 1, true), (5, 2, true)]);
+        // Inline code's own background is kept outside the selection.
+        let got = highlight_runs(runs(&[4, 3, 5]), 0..2, bg);
+        assert_eq!(got[2].background_color, Some(gpui::black()));
+    }
+
+    #[test]
+    fn selected_runs_highlight_the_selected_part_of_a_chunk() {
+        let bg = gpui::red();
+        let key = Key(vec![3]);
+        let at = |offset| Pos {
+            key: key.clone(),
+            offset,
+        };
+        // A code chunk 10 bytes into its block, selected from 12 to 15.
+        let sel = Selection {
+            anchor: at(12),
+            head: at(15),
+        };
+        let text = "abcdefgh";
+        let got = selected_runs(runs(&[8]), text, &key, 10, Some(&sel), bg);
+        assert_eq!(
+            shape(&got, bg),
+            [(2, 0, false), (3, 0, true), (3, 0, false)]
+        );
+        // A selection reaching past the chunk stops at its end.
+        let sel = Selection {
+            anchor: at(4),
+            head: at(30),
+        };
+        let got = selected_runs(runs(&[8]), text, &key, 10, Some(&sel), bg);
+        assert_eq!(shape(&got, bg), [(8, 0, true)]);
+        // Nothing selected here, or no selection: the runs as they were.
+        let got = selected_runs(runs(&[8]), text, &key, 30, Some(&sel), bg);
+        assert_eq!(shape(&got, bg), [(8, 0, false)]);
+        let got = selected_runs(runs(&[8]), text, &Key(vec![4]), 10, Some(&sel), bg);
+        assert_eq!(shape(&got, bg), [(8, 0, false)]);
+        assert_eq!(
+            shape(&selected_runs(runs(&[8]), text, &key, 10, None, bg), bg),
+            [(8, 0, false)]
+        );
+        // Never inside a character: "é" is bytes 1..3.
+        let sel = Selection {
+            anchor: at(2),
+            head: at(3),
+        };
+        let got = selected_runs(runs(&[4]), "aéb", &key, 0, Some(&sel), bg);
+        assert_eq!(
+            shape(&got, bg),
+            [(1, 0, false), (2, 0, true), (1, 0, false)]
         );
     }
 }

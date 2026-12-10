@@ -109,8 +109,10 @@ struct Walk<'a> {
     out: Vec<Piece<'a>>,
     path: Vec<u32>,
     /// The separator for the next piece, from the shallowest container
-    /// that moved on to its next child since the last piece: that's the
-    /// innermost container both pieces share.
+    /// that went into a child since the last piece: that's the innermost
+    /// container both pieces share. (A container going into its first
+    /// child is always deeper than the one that moved on since the last
+    /// piece, so it never wins.)
     pending: Option<(usize, &'static str)>,
 }
 
@@ -142,9 +144,7 @@ impl<'a> Walk<'a> {
 
     fn blocks(&mut self, blocks: &'a [Block]) {
         for (i, b) in blocks.iter().enumerate() {
-            if i > 0 {
-                self.next_child("\n\n");
-            }
+            self.next_child("\n\n");
             self.child(i, |w| w.block(b));
         }
     }
@@ -156,22 +156,16 @@ impl<'a> Walk<'a> {
             Block::Quote { blocks, .. } | Block::Footnote { blocks, .. } => self.blocks(blocks),
             Block::List { items, .. } => {
                 for (i, item) in items.iter().enumerate() {
-                    if i > 0 {
-                        self.next_child("\n");
-                    }
+                    self.next_child("\n");
                     self.child(i, |w| w.blocks(&item.blocks));
                 }
             }
             Block::Table { header, rows, .. } => {
                 for (r, cells) in std::iter::once(header).chain(rows).enumerate() {
-                    if r > 0 {
-                        self.next_child("\n");
-                    }
+                    self.next_child("\n");
                     self.child(r, |w| {
                         for (c, cell) in cells.iter().enumerate() {
-                            if c > 0 {
-                                w.next_child("\t");
-                            }
+                            w.next_child("\t");
                             w.child(c, |w| w.emit(&cell.text));
                         }
                     });
@@ -200,20 +194,18 @@ pub fn select_all(doc: &Document) -> Option<Selection> {
 }
 
 /// The plain text `sel` covers in `doc`: each text's selected part, joined
-/// by the separators of [`Piece`]. A text that's touched but not covered
-/// (the selection starts at its end or ends at its start) adds nothing.
+/// by the separators of [`Piece`]. Texts outside the selection, and those
+/// only touched at its ends (it starts at their end or ends at their
+/// start), add nothing; an empty text inside it (a table cell) keeps its
+/// place.
 pub fn copy_text(doc: &Document, sel: &Selection) -> String {
     let parts: Vec<(&str, &str)> = pieces(doc)
         .into_iter()
-        .filter_map(|p| {
+        .map(|p| {
             let len = p.text.len();
             let range = sel.range_in(&p.key, 0..len).unwrap_or(len..len);
-            let (start, end) = sel.ordered();
-            let covered = p.key >= start.key && p.key <= end.key;
-            covered.then(|| {
-                let range = floor_boundary(p.text, range.start)..floor_boundary(p.text, range.end);
-                (p.sep, &p.text[range])
-            })
+            let range = floor_boundary(p.text, range.start)..floor_boundary(p.text, range.end);
+            (p.sep, &p.text[range])
         })
         .collect();
     let first = parts.iter().position(|(_, t)| !t.is_empty());
@@ -282,6 +274,13 @@ pub fn line_at(text: &str, offset: usize) -> Range<usize> {
     let start = text[..i].rfind('\n').map_or(0, |j| j + 1);
     let end = text[i..].find('\n').map_or(text.len(), |j| i + j);
     start..end
+}
+
+/// `y` moved inside the rows `top..bottom` (window pixels, `bottom`
+/// excluded), so a mouse dragged above or below the document selects up to
+/// the text visible at that edge, not the text drawn past it.
+pub fn clamp_to_view(y: f32, top: f32, bottom: f32) -> f32 {
+    y.clamp(top, bottom - 1.)
 }
 
 /// A text's bounds on screen, in window pixels.
@@ -427,6 +426,20 @@ mod tests {
         // A leading block without text doesn't give the first piece one.
         let got = keys_and_texts("![i](a.png)\n\nText.\n");
         assert_eq!(got, [(vec![1], "Text.".to_string(), "")]);
+        // Between items whose last block has no text, the list still
+        // decides, not the item it left.
+        let got = keys_and_texts("- a\n\n  ![i](x.png)\n- b\n");
+        let seps: Vec<_> = got.iter().map(|(_, t, s)| (t.as_str(), *s)).collect();
+        assert_eq!(seps, [("a", ""), ("b", "\n")]);
+    }
+
+    #[test]
+    fn clamp_to_view_keeps_the_point_on_visible_rows() {
+        assert_eq!(clamp_to_view(50., 10., 100.), 50.);
+        assert_eq!(clamp_to_view(-30., 10., 100.), 10.);
+        // The bottom edge itself is already below the last visible row.
+        assert_eq!(clamp_to_view(100., 10., 100.), 99.);
+        assert_eq!(clamp_to_view(500., 10., 100.), 99.);
     }
 
     #[test]

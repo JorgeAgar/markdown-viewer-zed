@@ -554,6 +554,11 @@ emoji 📝 [🔗 link](https://example.com) and `inline` code, all on one line: 
 2. Second
 - [x] done [task](h.md)
 - [ ] todo
+- A table inside an item:
+
+  | In | Item |
+  |----|------|
+  | [z](l.md) | 4 |
 
 | Left | Center | Right |
 |:-----|:------:|------:|
@@ -3863,4 +3868,106 @@ fn select_all_escape_reload_and_the_context_menu() {
         })
     });
     assert_eq!(selected(&v, cx), None);
+}
+
+#[test]
+fn nested_blocks_render_one_level_deeper() {
+    // Headings and cells inside a list item, a quote or a footnote are drawn
+    // as nested (no top-level spacing), and cells keep their alignment.
+    for (src, want) in [
+        ("# Top\n", "heading-depth-0"),
+        ("- #### In a list\n", "heading-depth-1"),
+        ("> #### In a quote\n", "heading-depth-1"),
+        ("Ref[^1].\n\n[^1]: #### In a footnote\n", "heading-depth-1"),
+        ("- a\n\n  - #### Deeper\n", "heading-depth-2"),
+    ] {
+        let (_, cx) = open(vec![(PathBuf::from("/x/n.md"), parsed(src))]);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(want).is_some(), "{src:?}: {want}");
+    }
+    let src = "| l | c | r | n |\n|:--|:-:|--:|---|\n| 1 | 2 | 3 | 4 |\n";
+    let (_, cx) = open(vec![(PathBuf::from("/x/t.md"), parsed(src))]);
+    cx.run_until_parked();
+    // `|`: a line between the cell and the one before it.
+    for cell in [
+        "cell-0-Left",
+        "cell-1-Center|",
+        "cell-2-Right|",
+        "cell-3-Left|",
+    ] {
+        assert!(cx.debug_bounds(cell).is_some(), "{cell}");
+    }
+}
+
+#[test]
+fn a_click_goes_to_the_nearest_character_boundary() {
+    let (v, cx) = open(vec![(PathBuf::from("/x/c.md"), parsed("Wide WWW text\n"))]);
+    cx.run_until_parked();
+    let (layout, text) = cx.update(|_, cx| {
+        let tab = v.read(cx).tabs.active().unwrap();
+        let hits = tab.hits.borrow();
+        (hits[0].layout.clone(), hits[0].text.clone())
+    });
+    let a = layout.position_for_index(5).unwrap();
+    let b = layout.position_for_index(6).unwrap();
+    let y = a.y + layout.line_height() / 2.;
+    let at = |frac: f32| closest_index(&layout, &text, point(a.x + (b.x - a.x) * frac, y));
+    // The left part of a "W" is before it, the right part after it.
+    assert_eq!(at(0.25), 5);
+    assert_eq!(at(0.75), 6);
+    // Past the end of the line: its end.
+    assert_eq!(
+        closest_index(&layout, &text, point(px(5000.), y)),
+        text.len()
+    );
+}
+
+#[test]
+fn double_click_in_a_later_chunk_of_a_split_code_block() {
+    // A code block longer than `CODE_CHUNK_LINES` is split into rows; a
+    // position in a later chunk counts from the start of the whole block.
+    let code: String = (0..100).map(|i| format!("word{i} other\n")).collect();
+    let src = format!("```\n{code}```\n");
+    let (v, cx) = open(vec![(PathBuf::from("/x/code.md"), parsed(&src))]);
+    cx.run_until_parked();
+    // Line 70 is in the second chunk, below the first screen.
+    cx.dispatch_action(PageDown);
+    cx.run_until_parked();
+    let offset = code.find("word70").unwrap() + 2;
+    let drawn = cx.update(|_, cx| {
+        let tab = v.read(cx).tabs.active().unwrap();
+        let hits = tab.hits.borrow();
+        hits.iter()
+            .any(|h| h.base > 0 && (h.base..h.base + h.text.len()).contains(&offset))
+    });
+    assert!(drawn, "line 70 must be drawn, in a chunk after the first");
+    let p = text_point(&v, cx, &[0], offset);
+    cx.simulate_event(MouseDownEvent {
+        position: p,
+        modifiers: Default::default(),
+        button: MouseButton::Left,
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.run_until_parked();
+    assert_eq!(selected(&v, cx).as_deref(), Some("word70"));
+}
+
+#[test]
+fn a_right_click_moves_an_open_context_menu() {
+    let (v, cx) = open(vec![(PathBuf::from("/x/m.md"), parsed("One.\n\nTwo.\n"))]);
+    let one = text_point(&v, cx, &[0], 1);
+    let two = text_point(&v, cx, &[1], 1);
+    for p in [one, two] {
+        cx.simulate_mouse_down(p, MouseButton::Right, Default::default());
+        cx.simulate_mouse_up(p, MouseButton::Right, Default::default());
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_, cx| v.read(cx).menu), Some(p));
+    }
+    // Without a selection, Copy is there but does nothing.
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("kept".into()));
+    let copy = cx.debug_bounds("menu-copy").expect("the menu shows Copy");
+    cx.simulate_click(copy.center(), Default::default());
+    cx.run_until_parked();
+    assert_eq!(clipboard(cx).as_deref(), Some("kept"));
 }

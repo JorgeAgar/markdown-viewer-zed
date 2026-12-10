@@ -501,10 +501,12 @@ fn text_at(hits: &[TextHit], viewport: Bounds<Pixels>, position: Point<Pixels>) 
     if viewport.size.height <= px(1.) {
         return None;
     }
-    let p = point(
-        position.x,
-        position.y.clamp(viewport.top(), viewport.bottom() - px(1.)),
+    let y = selection::clamp_to_view(
+        f32::from(position.y),
+        f32::from(viewport.top()),
+        f32::from(viewport.bottom()),
     );
+    let p = point(position.x, px(y));
     let mut order: Vec<&TextHit> = hits.iter().collect();
     order.sort_by(|a, b| (&a.key, a.base).cmp(&(&b.key, b.base)));
     let rects: Vec<selection::Rect> = order
@@ -1088,10 +1090,9 @@ impl Viewer {
             2 => span(selection::word_at(&at.text, local)),
             _ => span(selection::line_at(&at.text, local)),
         });
+        // A double or triple click is done; a single one goes on with a drag.
         self.selecting = (e.click_count <= 1).then_some(tab.id);
-        if e.click_count > 1 {
-            self.share_primary(cx);
-        }
+        self.share_primary(cx);
         cx.notify();
     }
 
@@ -1144,8 +1145,9 @@ impl Viewer {
                         .ok();
                 });
                 let released = this.clone();
-                window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
-                    if phase == DispatchPhase::Bubble && e.button == MouseButton::Left {
+                // Releasing any button ends it.
+                window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
                         released.update(cx, |this, cx| this.end_selection(cx)).ok();
                     }
                 });
@@ -1182,17 +1184,18 @@ impl Viewer {
                 .gap_6()
                 // A no-op outside tests (GPUI's `test-support`).
                 .debug_selector(move || id.into())
+                .text_color(if enabled { theme.fg } else { theme.muted })
                 .when(enabled, |d| d.hover(|s| s.bg(theme.hover)))
-                .when(!enabled, |d| d.text_color(theme.muted))
                 .child(label)
                 .child(div().text_color(theme.muted).child(key))
         };
         let close_menu = canvas(|_, _, _| {}, {
             let this = cx.weak_entity();
             move |_, _, window, _| {
-                window.on_mouse_event(move |e: &MouseDownEvent, phase, _, cx| {
-                    // A right click elsewhere moves the menu there.
-                    if phase == DispatchPhase::Bubble && e.button != MouseButton::Right {
+                // Runs before the document's own listeners, so a right
+                // click elsewhere reopens the menu there.
+                window.on_mouse_event(move |_: &MouseDownEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
                         this.update(cx, |this, cx| {
                             this.menu = None;
                             cx.notify();
@@ -1432,11 +1435,7 @@ impl Render for Viewer {
                     viewer: cx.weak_entity(),
                     code_scroll: tab.code_scroll.clone(),
                     shown: tab.shown.clone(),
-                    selection: tab
-                        .selection
-                        .clone()
-                        .filter(|s| !s.is_empty())
-                        .map(std::rc::Rc::new),
+                    selection: tab.selection.clone().map(std::rc::Rc::new),
                     hits: tab.hits.clone(),
                 };
                 let doc = tab.doc.clone();
