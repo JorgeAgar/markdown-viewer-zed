@@ -445,11 +445,16 @@ const WINDOW_TIMEOUT: Duration = Duration::from_secs(60);
 /// `MDVIEW_TRACE_STARTUP=quit mdview -n FILES…` must render a first frame and
 /// exit 0. Returns the reported first-frame time.
 fn first_frame(files: &[&Path]) -> Duration {
+    first_frame_with(files, |_| {})
+}
+
+fn first_frame_with(files: &[&Path], configure: impl FnOnce(&mut Command)) -> Duration {
     let _guard = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
     let mut cmd = Command::new(BIN);
     cmd.arg("-n")
         .args(files)
         .env("MDVIEW_TRACE_STARTUP", "quit");
+    configure(&mut cmd);
     let out = run(&mut cmd, WINDOW_TIMEOUT);
     let what = format!("mdview -n {files:?}");
     assert!(out.status.success(), "{what}: {}", describe(&out));
@@ -542,6 +547,19 @@ fn window_opens_a_huge_file_quickly() {
     let t = first_frame(&[&huge]);
     eprintln!("8 MB file: first frame {t:?}");
     assert!(t < Duration::from_secs(20), "first frame took {t:?}");
+
+    // Issue #12: when both Wayland and X11/XWayland are available, also check
+    // the X11 backend so queued startup events can't silently stall again.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        && std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+    {
+        let t = first_frame_with(&[&huge], |cmd| {
+            cmd.env_remove("WAYLAND_DISPLAY");
+        });
+        eprintln!("8 MB file (X11): first frame {t:?}");
+        assert!(t < Duration::from_secs(20), "X11 first frame took {t:?}");
+    }
 }
 
 #[test]

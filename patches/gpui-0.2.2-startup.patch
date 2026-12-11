@@ -662,6 +662,171 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
  
          let resource_database = x11rb::resource_manager::new_from_default(&xcb_connection)
              .context("Failed to create resource database")?;
+@@ -432,24 +438,16 @@
+             None
+         };
+ 
+-        // Safety: Safe if xcb::Connection always returns a valid fd
+-        let fd = unsafe { FdWrapper::new(Rc::clone(&xcb_connection)) };
+-
++        // mdview: use X11EventSource so events already buffered in libxcb's
++        // userspace queue wake calloop before epoll_wait sleeps.
+         handle
+-            .insert_source(
+-                Generic::new_with_error::<EventHandlerError>(
+-                    fd,
+-                    calloop::Interest::READ,
+-                    calloop::Mode::Level,
+-                ),
+-                {
+-                    let xcb_connection = xcb_connection.clone();
+-                    move |_readiness, _, client| {
+-                        client.process_x11_events(&xcb_connection)?;
+-                        Ok(calloop::PostAction::Continue)
+-                    }
+-                },
+-            )
++            .insert_source(X11EventSource::new(Rc::clone(&xcb_connection)), {
++                let xcb_connection = xcb_connection.clone();
++                move |initial_event, _, client| {
++                    client.process_x11_events_with_initial(&xcb_connection, initial_event)?;
++                    Ok(calloop::PostAction::Continue)
++                }
++            })
+             .map_err(|err| anyhow!("Failed to initialize X11 event source: {err:?}"))?;
+ 
+         handle
+@@ -521,6 +519,16 @@
+         &self,
+         xcb_connection: &XCBConnection,
+     ) -> Result<(), EventHandlerError> {
++        self.process_x11_events_with_initial(xcb_connection, None)
++    }
++
++    // mdview: accept the first event pre-polled by `X11EventSource::before_sleep`
++    // so queued events stay in FIFO order with the rest of the batch.
++    fn process_x11_events_with_initial(
++        &self,
++        xcb_connection: &XCBConnection,
++        mut initial_event: Option<Event>,
++    ) -> Result<(), EventHandlerError> {
+         loop {
+             let mut events = Vec::new();
+             let mut windows_to_refresh = HashSet::new();
+@@ -532,7 +540,11 @@
+             let mut last_keymap_change_event: Option<Event> = None;
+ 
+             loop {
+-                match xcb_connection.poll_for_event() {
++                let next_event = match initial_event.take() {
++                    Some(event) => Ok(Some(event)),
++                    None => xcb_connection.poll_for_event(),
++                };
++                match next_event {
+                     Ok(Some(event)) => {
+                         match event {
+                             Event::Expose(expose_event) => {
+@@ -2489,3 +2501,100 @@
+ fn valid_scale_factor(scale_factor: f32) -> bool {
+     scale_factor.is_sign_positive() && scale_factor.is_normal()
+ }
++
++// mdview: Synchronous XCB calls (.reply()/.check()) drain waiting X11 events
++// from the socket into libxcb's userspace queue, leaving the fd unreadable to
++// epoll_wait. Flush and poll XCB in `before_sleep` so already-queued events
++// (such as MapNotify buffered during initial window setup) wake the loop
++// instead of stalling indefinitely.
++struct X11EventSource {
++    connection_source: Generic<FdWrapper<Rc<XCBConnection>>, EventHandlerError>,
++    pending_event: Option<Event>,
++    fake_token: Option<calloop::Token>,
++}
++
++impl X11EventSource {
++    fn new(xcb_connection: Rc<XCBConnection>) -> Self {
++        // Safety: Safe if xcb::Connection always returns a valid fd
++        let fd = unsafe { FdWrapper::new(xcb_connection) };
++        Self {
++            connection_source: Generic::new_with_error::<EventHandlerError>(
++                fd,
++                calloop::Interest::READ,
++                calloop::Mode::Level,
++            ),
++            pending_event: None,
++            fake_token: None,
++        }
++    }
++}
++
++impl calloop::EventSource for X11EventSource {
++    type Event = Option<Event>;
++    type Metadata = ();
++    type Ret = Result<calloop::PostAction, EventHandlerError>;
++    type Error = EventHandlerError;
++
++    const NEEDS_EXTRA_LIFECYCLE_EVENTS: bool = true;
++
++    fn process_events<F>(
++        &mut self,
++        readiness: calloop::Readiness,
++        token: calloop::Token,
++        mut callback: F,
++    ) -> Result<calloop::PostAction, Self::Error>
++    where
++        F: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
++    {
++        if self.fake_token == Some(token) {
++            callback(self.pending_event.take(), &mut ())
++        } else {
++            let pending = &mut self.pending_event;
++            self.connection_source
++                .process_events(readiness, token, |_, _| callback(pending.take(), &mut ()))
++        }
++    }
++
++    fn register(
++        &mut self,
++        poll: &mut calloop::Poll,
++        token_factory: &mut calloop::TokenFactory,
++    ) -> calloop::Result<()> {
++        self.fake_token = Some(token_factory.token());
++        self.connection_source.register(poll, token_factory)
++    }
++
++    fn reregister(
++        &mut self,
++        poll: &mut calloop::Poll,
++        token_factory: &mut calloop::TokenFactory,
++    ) -> calloop::Result<()> {
++        self.fake_token = Some(token_factory.token());
++        self.connection_source.reregister(poll, token_factory)
++    }
++
++    fn unregister(&mut self, poll: &mut calloop::Poll) -> calloop::Result<()> {
++        self.fake_token = None;
++        self.connection_source.unregister(poll)
++    }
++
++    fn before_sleep(&mut self) -> calloop::Result<Option<(calloop::Readiness, calloop::Token)>> {
++        let xcb_connection = self.connection_source.get_ref();
++        xcb_flush(xcb_connection);
++        if self.pending_event.is_none() {
++            match xcb_connection.poll_for_event() {
++                Ok(event) => self.pending_event = event,
++                Err(err) => {
++                    let err = handle_connection_error(err);
++                    log::warn!("error while polling for X11 events: {err:?}");
++                }
++            }
++        }
++        Ok(self
++            .pending_event
++            .is_some()
++            .then_some(self.fake_token)
++            .flatten()
++            .map(|token| (calloop::Readiness::EMPTY, token)))
++    }
++}
 diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platform/mac/platform.rs gpui-0.2.2-mdview/src/platform/mac/platform.rs
 --- gpui-0.2.2/src/platform/mac/platform.rs
 +++ gpui-0.2.2-mdview/src/platform/mac/platform.rs

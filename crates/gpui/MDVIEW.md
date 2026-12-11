@@ -116,6 +116,26 @@ the sprite atlas. `App::take_asset` removes it and returns it if it had
 finished loading, without starting a load the way `fetch_asset` would, so
 the caller can free the texture with `App::drop_image`.
 
+## 10. Drain queued X11 events before sleeping
+
+`platform/linux/x11/client.rs`
+
+Upstream polls only the XCB socket file descriptor with `calloop::Generic`.
+Any synchronous XCB round-trip (`.check()` or `.reply()`, such as setting
+`WM_NAME` / `_NET_WM_NAME` during the initial pre-loop draw after
+`map_window()`) reads waiting X11 events from the socket into `libxcb`'s
+userspace queue, leaving the kernel socket empty. When `X11Client::run`
+then enters `epoll_wait`, already-queued events (`MapNotify`, `Expose`,
+`ConfigureNotify`, `VisibilityNotify`) sit unread and the refresh loop
+never starts (issue #12, reliably triggered when opening large files gives
+the compositor time to map the window before the initial `set_title`).
+
+`X11EventSource` wraps the XCB fd and implements `calloop::EventSource`
+with `NEEDS_EXTRA_LIFECYCLE_EVENTS = true`: `before_sleep` flushes XCB and
+polls `poll_for_event()`, waking the loop immediately with a synthetic
+event if any event is already buffered in `libxcb` and passing it as the
+first event to `process_x11_events_with_initial` so FIFO order is preserved.
+
 ## Measurements
 
 Time from `main()` to the first frame submitted and presented. Medians;
