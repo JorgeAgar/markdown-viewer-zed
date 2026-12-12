@@ -136,6 +136,19 @@ polls `poll_for_event()`, waking the loop immediately with a synthetic
 event if any event is already buffered in `libxcb` and passing it as the
 first event to `process_x11_events_with_initial` so FIFO order is preserved.
 
+## 11. Release the client borrow before running appearance callbacks
+
+`platform/linux/x11/client.rs`, `platform/linux/wayland/client.rs`
+
+The XDG desktop portal `WindowAppearance` handler iterated
+`client.0.borrow_mut().windows` while calling `window.set_appearance(...)`.
+`set_appearance` invokes the window's appearance callback; any code reached
+from there that borrows the platform client (for example `set_cursor_style`
+during synchronous drawing under GPUI's `test-support` feature, which
+`cargo test` unifies into the binary run by `tests/cli.rs`) panicked with
+`RefCell already borrowed`. Both Linux clients now clone the window handles
+and drop the client `RefCell` borrow before calling `set_appearance`.
+
 ## Measurements
 
 Time from `main()` to the first frame submitted and presented. Medians;

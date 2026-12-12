@@ -455,8 +455,20 @@ impl X11Client {
                 move |event, _, client| match event {
                     XDPEvent::WindowAppearance(appearance) => {
                         client.with_common(|common| common.appearance = appearance);
-                        for window in client.0.borrow_mut().windows.values_mut() {
-                            window.window.set_appearance(appearance);
+                        // mdview: release the client borrow before calling into
+                        // the app. `set_appearance` runs the window's appearance
+                        // callback, which can re-enter `X11Client` (e.g.
+                        // `set_cursor_style` during a draw under `test-support`)
+                        // and panic with "RefCell already borrowed".
+                        let windows: Vec<_> = client
+                            .0
+                            .borrow()
+                            .windows
+                            .values()
+                            .map(|window| window.window.clone())
+                            .collect();
+                        for mut window in windows {
+                            window.set_appearance(appearance);
                         }
                     }
                     XDPEvent::CursorTheme(_) | XDPEvent::CursorSize(_) => {

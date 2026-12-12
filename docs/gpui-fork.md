@@ -3,7 +3,7 @@
 mdview uses its own copy of [GPUI](https://crates.io/crates/gpui) 0.2.2. The
 copy lives in `crates/gpui` and replaces the crates.io version through
 `[patch.crates-io]` in the root `Cargo.toml`. It's identical to upstream
-except for three startup fixes and seven small follow-up patches.
+except for three startup fixes and eight small follow-up patches.
 
 - Every change is marked in the code with a `// mdview:` comment.
 - `patches/gpui-0.2.2-startup.patch` holds the full diff against upstream.
@@ -46,6 +46,7 @@ flowchart TB
 | 8 | A scroll offset restored after a reset (or kept while the item shrank) can be past the end of the item at the scroll top, which is then drawn above the viewport. | When the scroll-top item is measured and the offset is at or past its end, the list starts at the item's top; `scroll_to_reveal_item` uses `Bias::Right` so exact row boundaries normalize to the next row at offset 0. | `elements/list.rs` |
 | 9 | `App::remove_asset` drops a cached image without returning it, so its texture stays in the sprite atlas. | `App::take_asset` removes an asset and returns it if it had loaded (never starting a load), for `App::drop_image`. | `app.rs` |
 | 10 | Synchronous XCB calls (`.check()` / `.reply()`) drain incoming X11 events into `libxcb`'s userspace queue, so `epoll_wait` can sleep forever with `MapNotify` already buffered (issue #12). | `X11EventSource` flushes and polls XCB in `calloop::EventSource::before_sleep`, waking the loop immediately when queued events are waiting. | `platform/linux/x11/client.rs` |
+| 11 | The Linux XDG portal `WindowAppearance` handler holds the client `RefCell` borrow while running `set_appearance` callbacks, panicking with `RefCell already borrowed` if the callback re-enters the platform (e.g. `set_cursor_style` during synchronous draw under `test-support`). | Clone the window handles and drop the client borrow before calling `set_appearance` on both X11 and Wayland. | `platform/linux/x11/client.rs`, `platform/linux/wayland/client.rs` |
 
 The X11 backend has been tested through XWayland under niri; native Xorg
 has not been tested.

@@ -534,11 +534,17 @@ impl WaylandClient {
                 move |event, _, client| match event {
                     XDPEvent::WindowAppearance(appearance) => {
                         if let Some(client) = client.0.upgrade() {
-                            let mut client = client.borrow_mut();
+                            // mdview: release the client borrow before running
+                            // appearance callbacks so re-entrant platform calls
+                            // (such as `set_cursor_style`) cannot panic with
+                            // "RefCell already borrowed".
+                            let windows: Vec<_> = {
+                                let mut client = client.borrow_mut();
+                                client.common.appearance = appearance;
+                                client.windows.values().cloned().collect()
+                            };
 
-                            client.common.appearance = appearance;
-
-                            for window in client.windows.values_mut() {
+                            for mut window in windows {
                                 window.set_appearance(appearance);
                             }
                         }
