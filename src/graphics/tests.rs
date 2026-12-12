@@ -1186,6 +1186,39 @@ fn fallback_skips_excluded_faces_and_needs_a_base() {
 }
 
 #[test]
+fn fallback_keeps_first_face_on_exact_tie_and_beats_higher_lower_bound() {
+    // Two faces with identical metadata both have `✓`: stable ordering picks
+    // the first one, and a lower-priority face that also has `✓` never wins.
+    let mut db = Database::new();
+    let base = face(
+        &mut db,
+        "Main-Regular",
+        "Test Sans",
+        Style::Normal,
+        400,
+        false,
+    );
+    let first = face(
+        &mut db,
+        "AMS-Regular",
+        "Test Sans Symbols",
+        Style::Normal,
+        400,
+        false,
+    );
+    face(
+        &mut db,
+        "AMS-Regular",
+        "Test Sans Symbols",
+        Style::Normal,
+        400,
+        false,
+    );
+    face(&mut db, "AMS-Regular", "Other", Style::Normal, 700, true);
+    assert_eq!(fallback(db, CHECK, base), Some(first));
+}
+
+#[test]
 fn fallback_avoids_mismatched_style_latin_takeover_and_preserves_italics_end_to_end() {
     // When an upright symbol face (lacking Latin) and an upright full-Latin
     // face in the same family both have `→`, prefer the symbol face so usvg

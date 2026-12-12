@@ -149,6 +149,73 @@ during synchronous drawing under GPUI's `test-support` feature, which
 `RefCell already borrowed`. Both Linux clients now clone the window handles
 and drop the client `RefCell` borrow before calling `set_appearance`.
 
+## 12. Lazily load Linux font faces and fix symbol/math fallback families
+
+`platform/linux/text_system.rs`, `Cargo.toml`
+
+Upstream `CosmicTextSystem::load_family` calls `FontSystem::get_font` on every
+face in a requested family (for example all 12 weights/styles of Noto Sans and
+all 6 of Noto Sans Mono), mmapping and parsing unused font files on the first
+frame. `font_id` now matches against `fontdb` metadata first and lazily loads
+only the winning face, caching resolved `(family, features, weight, style)`
+queries.
+
+In addition, `cosmic-text`'s Unix `PlatformFallback` misspells `"Noto Sans
+Symbols 2"` as `"Noto Sans Symbols2"` and omits `"Noto Sans Math"`, causing
+characters such as `✓` and `≤` to fall through to a full scan of every system
+font and permanently mmap/parse dozens of unrelated fonts in `FontSystem`'s
+cache. `CosmicTextSystem::new` installs a `LinuxFallback` wrapper adding
+`"Noto Sans Symbols 2"`, `"Noto Sans Math"`, and `"Liberation Sans"` (reusing
+`unicode-script`, which is already in `cosmic-text`'s dependency tree).
+
+## 13. Right-size the element arena and drop overflow chunks
+
+`window.rs`, `arena.rs`
+
+`ELEMENT_ARENA` previously allocated a 1 MiB chunk up front and retained every
+extra chunk allocated during peak frames forever. It now starts with 64 KiB
+chunks (growing on demand) and `Arena::clear` truncates back to the first chunk
+at the end of each frame, saving ~960 KiB of resident heap on typical frames.
+
+## 14. Cap Linux background worker threads
+
+`platform/linux/dispatcher.rs`
+
+`LinuxDispatcher::new` spawned one worker thread per logical CPU (12–64 threads
+on modern machines). Capping the pool to at most 4 workers reduces thread
+stacks, per-thread glibc malloc arenas, and startup thread-creation overhead.
+
+## 15. Lazily allocate Blade path intermediate textures
+
+`platform/blade/blade_renderer.rs`
+
+`BladeRenderer::new` and `update_drawable_size_impl` eagerly allocated full-size
+path intermediate and MSAA textures even when a window only draws quads and
+sprites. They are now allocated on demand on the first `draw_paths_to_intermediate`
+call and freed on resize or destroy.
+
+## 16. Skip loading lavapipe when a hardware Vulkan driver is available
+
+`platform/blade/blade_context.rs`, `platform.rs`, `platform/linux/wayland/client.rs`, `platform/linux/x11/client.rs`
+
+During `vkCreateInstance`, the Khronos Vulkan loader `dlopen`s every installed
+ICD including Mesa's software renderer (`libvulkan_lvp.so` + `libLLVM.so`,
+~19 MiB RSS), even when a hardware GPU is selected. `prefer_hardware_vulkan()`
+(called at startup before spawning threads) sets `VK_LOADER_DRIVERS_DISABLE=*lvp*`
+when no user Vulkan driver env var is set and both an accessible `/dev/dri/renderD*`
+node and a non-software Vulkan ICD manifest exist. If hardware Vulkan
+initialization still fails, `BladeContext::init_or_fallback` clears the variable
+and retries with lavapipe automatically.
+
+## 17. Drop the unused AVIF encoder feature from `image`
+
+`Cargo.toml`
+
+Upstream enables `image`'s default features, which include `avif` (`ravif` +
+`rav1e`, an AV1 encoder; GPUI only decodes images, and AVIF decoding uses
+`avif-native`, which is already off). Disabling `avif` while keeping all image
+decoding features drops ~25 unused crates and reduces binary size and build time.
+
 ## Measurements
 
 Time from `main()` to the first frame submitted and presented. Medians;

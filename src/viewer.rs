@@ -1348,15 +1348,22 @@ impl Render for Viewer {
 
         if !self.traced_startup {
             self.traced_startup = true;
-            if std::env::var_os("MDVIEW_TRACE_STARTUP").is_some() {
-                let start = *crate::START.get().unwrap();
-                window.on_next_frame(move |_, cx| {
-                    eprintln!("first frame: {:?}", start.elapsed());
-                    if std::env::var_os("MDVIEW_TRACE_STARTUP").is_some_and(|v| v == "quit") {
-                        cx.quit();
+            let trace = std::env::var_os("MDVIEW_TRACE_STARTUP");
+            window.on_next_frame(move |_, cx| {
+                if let Some(mode) = trace {
+                    if let Some(start) = crate::START.get() {
+                        eprintln!("first frame: {:?}", start.elapsed());
                     }
-                });
-            }
+                    if mode == "quit" {
+                        cx.quit();
+                        return;
+                    }
+                }
+                // Release temporary startup allocations (Vulkan shader
+                // compilation, font scan, initial parse) back to the OS once
+                // the first frame has been submitted.
+                crate::trim_heap();
+            });
         }
 
         let title: SharedString = match self.tabs.active() {

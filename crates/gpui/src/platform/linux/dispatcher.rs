@@ -27,9 +27,13 @@ pub(crate) struct LinuxDispatcher {
 impl LinuxDispatcher {
     pub fn new(main_sender: Sender<Runnable>) -> Self {
         let (background_sender, background_receiver) = flume::unbounded::<Runnable>();
+        // mdview: cap background workers at 4 instead of spawning one thread
+        // per logical CPU; saves thread stacks, per-thread malloc arenas, and
+        // startup clone overhead on high-core-count machines.
         let thread_count = std::thread::available_parallelism()
             .map(|i| i.get())
-            .unwrap_or(1);
+            .unwrap_or(1)
+            .min(4);
 
         let mut background_threads = (0..thread_count)
             .map(|i| {

@@ -42,6 +42,15 @@ use viewer::{
 /// Process start, for `MDVIEW_TRACE_STARTUP=1`.
 pub static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
+/// Returns unused heap pages from glibc arenas back to the OS after startup
+/// or background rendering bursts.
+pub(crate) fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 fn main() {
     START.get_or_init(std::time::Instant::now);
     let cli::Command::Run {
@@ -61,6 +70,9 @@ fn main() {
         platform::ipc::Instance::Primary(listener) => listener,
     };
     let owns_socket = listener.is_some();
+
+    #[cfg(target_os = "linux")]
+    gpui::prefer_hardware_vulkan();
 
     // Parse in parallel with GPUI start-up.
     let preload = std::thread::spawn(move || paths.into_iter().map(viewer::load).collect());

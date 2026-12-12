@@ -504,10 +504,12 @@ impl WaylandClient {
             })
             .unwrap();
 
-        let gpu_context = gpu_init
-            .join()
-            .expect("GPU init thread panicked")
-            .expect("Unable to init GPU context");
+        // mdview: if hardware-only Vulkan init failed after we skipped
+        // lavapipe, re-enable lavapipe and retry automatically.
+        let gpu_context = BladeContext::init_or_fallback(
+            gpu_init.join().expect("GPU init thread panicked"),
+        )
+        .expect("Unable to init GPU context");
 
         let seat = seat.unwrap();
         let globals = Globals::new(

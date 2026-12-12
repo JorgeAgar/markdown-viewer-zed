@@ -209,7 +209,10 @@ slotmap::new_key_type! {
 }
 
 thread_local! {
-    pub(crate) static ELEMENT_ARENA: RefCell<Arena> = RefCell::new(Arena::new(1024 * 1024));
+    // mdview: start with 64 KiB chunks instead of 1 MiB; the arena grows on
+    // demand and drops overflow chunks on `clear()`, saving ~960 KiB of
+    // resident heap for typical frames.
+    pub(crate) static ELEMENT_ARENA: RefCell<Arena> = RefCell::new(Arena::new(64 * 1024));
 }
 
 /// Returned when the element arena has been used and so must be cleared before the next draw.

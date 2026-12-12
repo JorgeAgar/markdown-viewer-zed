@@ -106,6 +106,9 @@ impl Arena {
         for chunk_index in 0..=self.current_chunk_index {
             self.chunks[chunk_index].reset();
         }
+        // mdview: release overflow chunks after a large frame so peak frames do
+        // not keep extra arena memory pinned forever.
+        self.chunks.truncate(1);
         self.current_chunk_index = 0;
     }
 
@@ -256,6 +259,21 @@ mod tests {
         arena.alloc(|| 4u32);
 
         assert_eq!(arena.capacity(), 24);
+    }
+
+    #[test]
+    fn test_arena_clear_drops_overflow_chunks() {
+        let mut arena = Arena::new(8);
+        arena.alloc(|| 1u64);
+        arena.alloc(|| 2u64);
+        arena.alloc(|| 3u64);
+        assert_eq!(arena.capacity(), 24);
+
+        arena.clear();
+        assert_eq!(arena.capacity(), 8);
+
+        let v = arena.alloc(|| 42u64);
+        assert_eq!(*v, 42);
     }
 
     #[test]

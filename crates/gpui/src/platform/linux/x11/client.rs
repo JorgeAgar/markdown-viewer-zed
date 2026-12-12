@@ -414,10 +414,14 @@ impl X11Client {
             .to_string();
         let keyboard_layout = LinuxKeyboardLayout::new(layout_name.into());
 
-        let gpu_context = gpu_init
-            .join()
-            .map_err(|_| anyhow::anyhow!("GPU init thread panicked"))?
-            .context("Unable to init GPU context")?;
+        // mdview: if hardware-only Vulkan init failed after we skipped
+        // lavapipe, re-enable lavapipe and retry automatically.
+        let gpu_context = BladeContext::init_or_fallback(
+            gpu_init
+                .join()
+                .map_err(|_| anyhow::anyhow!("GPU init thread panicked"))?,
+        )
+        .context("Unable to init GPU context")?;
 
         let resource_database = x11rb::resource_manager::new_from_default(&xcb_connection)
             .context("Failed to create resource database")?;

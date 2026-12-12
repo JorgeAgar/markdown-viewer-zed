@@ -69,6 +69,7 @@ wayland = [
     "bytemuck",
     "ashpd/wayland",
     "cosmic-text",
+    "unicode-script",
     "font-kit",
     "calloop-wayland-source",
     "wayland-backend",
@@ -88,6 +89,7 @@ x11 = [
     "bytemuck",
     "ashpd",
     "cosmic-text",
+    "unicode-script",
     "font-kit",
     "as-raw-xcb-connection",
     "x11rb",
@@ -278,8 +280,29 @@ package = "gpui-macros"
 version = "0.2.2"
 package = "gpui_http_client"
 
+# mdview: disable `image`'s default `avif` feature, which only pulls in the
+# `ravif`/`rav1e` AV1 encoder (GPUI only decodes images; AVIF decoding uses
+# `avif-native`, which is already off). All decoding formats remain enabled.
 [dependencies.image]
 version = "0.25.1"
+default-features = false
+features = [
+    "rayon",
+    "bmp",
+    "dds",
+    "exr",
+    "ff",
+    "gif",
+    "hdr",
+    "ico",
+    "jpeg",
+    "png",
+    "pnm",
+    "qoi",
+    "tga",
+    "tiff",
+    "webp",
+]
 
 [dependencies.inventory]
 version = "0.3.19"
@@ -485,6 +508,12 @@ optional = true
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.cosmic-text]
 version = "0.14.0"
+optional = true
+
+# mdview: already in cosmic-text's dependency tree; needed to implement
+# `cosmic_text::Fallback` for Linux symbol/math fallback families.
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.unicode-script]
+version = "0.5"
 optional = true
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.filedescriptor]

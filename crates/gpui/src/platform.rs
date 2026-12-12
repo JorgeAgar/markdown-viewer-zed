@@ -17,6 +17,16 @@ mod mac;
 ))]
 mod blade;
 
+// mdview: expose hardware Vulkan preference so callers can skip loading
+// lavapipe (and libLLVM) before spawning threads when a hardware GPU is ready.
+/// Avoids loading Mesa's software Vulkan ICD (lavapipe) when an accessible
+/// hardware GPU and non-software Vulkan ICD are present. Must be called before
+/// spawning threads that read environment variables.
+#[cfg(all(target_os = "linux", any(feature = "x11", feature = "wayland")))]
+pub fn prefer_hardware_vulkan() {
+    blade::BladeContext::prefer_hardware_vulkan();
+}
+
 #[cfg(any(test, feature = "test-support"))]
 mod test;
 
