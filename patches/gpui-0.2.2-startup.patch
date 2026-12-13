@@ -251,7 +251,7 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/eleme
 diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platform/blade/blade_context.rs gpui-0.2.2-mdview/src/platform/blade/blade_context.rs
 --- gpui-0.2.2/src/platform/blade/blade_context.rs
 +++ gpui-0.2.2-mdview/src/platform/blade/blade_context.rs
-@@ -1,14 +1,71 @@
+@@ -1,14 +1,79 @@
  use anyhow::Context as _;
  use blade_graphics as gpu;
  use std::sync::Arc;
@@ -287,7 +287,7 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
 +        if USER_VARS.iter().any(|k| std::env::var_os(k).is_some()) {
 +            return;
 +        }
-+        if has_accessible_render_node() && has_hardware_vulkan_icd() {
++        if has_matching_hardware_gpu_and_icd() {
 +            // SAFETY: caller ensures single-threaded invocation before worker
 +            // threads are spawned.
 +            unsafe {
@@ -297,10 +297,18 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
 +        }
 +    }
 +
++    /// mdview: true while we have `VK_LOADER_DRIVERS_DISABLE=*lvp*` set in our
++    /// environment, so child processes spawned by GPUI can strip it instead of
++    /// inheriting it.
++    #[cfg(target_os = "linux")]
++    pub(crate) fn disabled_lvp() -> bool {
++        DISABLED_LVP.load(Ordering::Acquire)
++    }
++
 +    /// mdview: if hardware Vulkan initialization failed after
 +    /// `prefer_hardware_vulkan()`, clear our `VK_LOADER_DRIVERS_DISABLE` and
 +    /// retry so systems without a working hardware Vulkan driver still fall
-+    /// back to lavapipe.
++    /// back to lavapipe. Called before `LinuxDispatcher` spawns worker threads.
 +    #[cfg(target_os = "linux")]
 +    pub(crate) fn init_or_fallback(first: anyhow::Result<Self>) -> anyhow::Result<Self> {
 +        if first.is_ok() {
@@ -315,7 +323,7 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
 +        first
 +    }
 +
-+    #[cfg(not(target_os = "linux"))]
++    #[cfg(target_os = "freebsd")]
 +    pub(crate) fn init_or_fallback(first: anyhow::Result<Self>) -> anyhow::Result<Self> {
 +        first
 +    }
@@ -323,17 +331,18 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
      pub fn new() -> anyhow::Result<Self> {
          let device_id_forced = match std::env::var("ZED_DEVICE_ID") {
              Ok(val) => parse_pci_id(&val)
-@@ -36,6 +93,68 @@
+@@ -36,6 +101,104 @@
      }
  }
  
 +#[cfg(target_os = "linux")]
-+fn has_accessible_render_node() -> bool {
++fn accessible_render_node_vendors() -> Vec<Option<String>> {
 +    use std::ffi::CString;
 +    use std::os::unix::ffi::OsStrExt;
 +    let Ok(entries) = std::fs::read_dir("/dev/dri") else {
-+        return false;
++        return Vec::new();
 +    };
++    let mut vendors = Vec::new();
 +    for entry in entries.flatten() {
 +        let name = entry.file_name();
 +        if !name.as_bytes().starts_with(b"renderD") {
@@ -342,10 +351,15 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
 +        if let Ok(cpath) = CString::new(entry.path().as_os_str().as_bytes())
 +            && unsafe { libc::access(cpath.as_ptr(), libc::R_OK | libc::W_OK) } == 0
 +        {
-+            return true;
++            let vendor = name.to_str().and_then(|node| {
++                std::fs::read_to_string(format!("/sys/class/drm/{node}/device/vendor"))
++                    .ok()
++                    .map(|s| s.trim().to_ascii_lowercase())
++            });
++            vendors.push(vendor);
 +        }
 +    }
-+    false
++    vendors
 +}
 +
 +#[cfg(target_os = "linux")]
@@ -360,8 +374,36 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
 +        || lower.contains("llvmpipe"))
 +}
 +
++/// mdview: match an accessible DRM render node's PCI vendor ID (when present)
++/// against Vulkan ICD filenames so VMs (virtio-gpu, qxl, bochs, VMware,
++/// VirtualBox) with distro-installed hardware ICDs don't disable lavapipe.
 +#[cfg(target_os = "linux")]
-+fn has_hardware_vulkan_icd() -> bool {
++fn icd_matches_vendor(icd_filename: &str, vendor: Option<&str>) -> bool {
++    if !is_hardware_vulkan_icd_filename(icd_filename) {
++        return false;
++    }
++    let lower = icd_filename.to_ascii_lowercase();
++    match vendor {
++        Some("0x8086") => lower.contains("intel"),
++        Some("0x1002") => lower.contains("radeon") || lower.contains("amd"),
++        Some("0x10de") => {
++            lower.contains("nvidia") || lower.contains("nouveau") || lower.contains("nvk")
++        }
++        // Non-PCI GPUs (e.g. ARM SoCs: broadcom, panfrost, freedreno/turnip)
++        // don't expose a PCI vendor file; accept any non-software ICD.
++        None => true,
++        // Unknown or VM PCI vendors (virtio 0x1af4, qxl 0x1b36, bochs 0x1234,
++        // vmware 0x15ad, virtualbox 0x80ee, etc.): keep lavapipe enabled.
++        Some(_) => false,
++    }
++}
++
++#[cfg(target_os = "linux")]
++fn has_matching_hardware_gpu_and_icd() -> bool {
++    let vendors = accessible_render_node_vendors();
++    if vendors.is_empty() {
++        return false;
++    }
 +    let mut dirs: Vec<std::path::PathBuf> = vec![
 +        "/etc/vulkan/icd.d".into(),
 +        "/usr/share/vulkan/icd.d".into(),
@@ -377,10 +419,12 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
 +            continue;
 +        };
 +        for entry in entries.flatten() {
-+            if entry
-+                .file_name()
-+                .to_str()
-+                .is_some_and(is_hardware_vulkan_icd_filename)
++            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
++                continue;
++            };
++            if vendors
++                .iter()
++                .any(|v| icd_matches_vendor(&name, v.as_deref()))
 +            {
 +                return true;
 +            }
@@ -392,7 +436,7 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
  fn parse_pci_id(id: &str) -> anyhow::Result<u32> {
      let mut id = id.trim();
  
-@@ -77,4 +196,19 @@
+@@ -77,4 +240,30 @@
              parse_pci_id(&format!("{:#X}", 0x1234)).unwrap(),
          );
      }
@@ -400,7 +444,7 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
 +    #[cfg(target_os = "linux")]
 +    #[test]
 +    fn test_is_hardware_vulkan_icd_filename() {
-+        use super::is_hardware_vulkan_icd_filename;
++        use super::{icd_matches_vendor, is_hardware_vulkan_icd_filename};
 +        assert!(is_hardware_vulkan_icd_filename("intel_icd.json"));
 +        assert!(is_hardware_vulkan_icd_filename("radeon_icd.x86_64.json"));
 +        assert!(is_hardware_vulkan_icd_filename("nvidia_icd.json"));
@@ -410,6 +454,17 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
 +        assert!(!is_hardware_vulkan_icd_filename("softpipe.json"));
 +        assert!(!is_hardware_vulkan_icd_filename("llvmpipe_icd.json"));
 +        assert!(!is_hardware_vulkan_icd_filename("intel_icd.txt"));
++
++        assert!(icd_matches_vendor("intel_icd.json", Some("0x8086")));
++        assert!(!icd_matches_vendor("radeon_icd.json", Some("0x8086")));
++        assert!(icd_matches_vendor("radeon_icd.x86_64.json", Some("0x1002")));
++        assert!(icd_matches_vendor("nvidia_icd.json", Some("0x10de")));
++        assert!(icd_matches_vendor("nouveau_icd.json", Some("0x10de")));
++        // VM GPU with distro-installed Intel ICD must not disable lavapipe.
++        assert!(!icd_matches_vendor("intel_icd.json", Some("0x1af4")));
++        // Non-PCI ARM/SoC GPU with a hardware ICD.
++        assert!(icd_matches_vendor("broadcom_icd.json", None));
++        assert!(!icd_matches_vendor("lvp_icd.json", None));
 +    }
  }
 diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platform/blade/blade_renderer.rs gpui-0.2.2-mdview/src/platform/blade/blade_renderer.rs
@@ -930,7 +985,56 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
 diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platform/linux/platform.rs gpui-0.2.2-mdview/src/platform/linux/platform.rs
 --- gpui-0.2.2/src/platform/linux/platform.rs
 +++ gpui-0.2.2-mdview/src/platform/linux/platform.rs
-@@ -309,16 +309,25 @@
+@@ -106,12 +106,22 @@
+ 
+ impl LinuxCommon {
+     pub fn new(signal: LoopSignal) -> (Self, Channel<Runnable>) {
+-        let (main_sender, main_receiver) = calloop::channel::channel::<Runnable>();
+-
+         #[cfg(any(feature = "wayland", feature = "x11"))]
+-        let text_system = Arc::new(crate::CosmicTextSystem::new());
++        let text_system: Arc<dyn PlatformTextSystem> = Arc::new(crate::CosmicTextSystem::new());
+         #[cfg(not(any(feature = "wayland", feature = "x11")))]
+-        let text_system = Arc::new(crate::NoopTextSystem::new());
++        let text_system: Arc<dyn PlatformTextSystem> = Arc::new(crate::NoopTextSystem::new());
++        Self::new_with_text_system(signal, text_system)
++    }
++
++    // mdview: let Wayland/X11 clients build `CosmicTextSystem` while Vulkan
++    // initializes, then spawn `LinuxDispatcher`'s worker/timer threads only
++    // after `gpu_init` joins and any lavapipe fallback finishes.
++    #[cfg_attr(not(any(feature = "wayland", feature = "x11")), allow(dead_code))]
++    pub fn new_with_text_system(
++        signal: LoopSignal,
++        text_system: Arc<dyn PlatformTextSystem>,
++    ) -> (Self, Channel<Runnable>) {
++        let (main_sender, main_receiver) = calloop::channel::channel::<Runnable>();
+ 
+         let callbacks = PlatformHandlers::default();
+ 
+@@ -215,12 +225,18 @@
+             clippy::disallowed_methods,
+             reason = "We are restarting ourselves, using std command thus is fine"
+         )]
+-        let restart_process = Command::new("/usr/bin/env")
++        let mut restart_cmd = Command::new("/usr/bin/env");
++        restart_cmd
+             .arg("bash")
+             .arg("-c")
+             .arg(script)
+-            .process_group(0)
+-            .spawn();
++            .process_group(0);
++        // mdview: don't leak our internal VK_LOADER_DRIVERS_DISABLE override to child processes.
++        #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
++        if crate::platform::blade::BladeContext::disabled_lvp() {
++            restart_cmd.env_remove("VK_LOADER_DRIVERS_DISABLE");
++        }
++        let restart_process = restart_cmd.spawn();
+ 
+         match restart_process {
+             Ok(_) => self.quit(),
+@@ -309,16 +325,25 @@
                      "Open File"
                  };
  
@@ -960,6 +1064,42 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
                      Ok(request) => request,
                      Err(err) => {
                          let result = match err {
+@@ -611,6 +636,11 @@
+                 }
+ 
+                 for mut command in open::commands(uri.to_string()) {
++                    // mdview: don't leak our internal VK_LOADER_DRIVERS_DISABLE override to child processes.
++                    #[cfg(target_os = "linux")]
++                    if crate::platform::blade::BladeContext::disabled_lvp() {
++                        command.env_remove("VK_LOADER_DRIVERS_DISABLE");
++                    }
+                     if let Some(token) = activation_token.as_ref() {
+                         command.env("XDG_ACTIVATION_TOKEN", token);
+                     }
+@@ -647,10 +677,20 @@
+                     Ok(_) => return,
+                     Err(e) => log::error!("Failed to open with dbus: {}", e),
+                 }
+-                if path.is_dir() {
+-                    open::that_detached(path).log_err();
++                let target = if path.is_dir() {
++                    path.as_path()
+                 } else {
+-                    open::that_detached(path.parent().unwrap_or(Path::new(""))).log_err();
++                    path.parent().unwrap_or(Path::new(""))
++                };
++                for mut command in open::commands(target) {
++                    // mdview: don't leak our internal VK_LOADER_DRIVERS_DISABLE override to child processes.
++                    #[cfg(target_os = "linux")]
++                    if crate::platform::blade::BladeContext::disabled_lvp() {
++                        command.env_remove("VK_LOADER_DRIVERS_DISABLE");
++                    }
++                    if smol::process::Command::from(command).spawn().log_err().is_some() {
++                        return;
++                    }
+                 }
+             }
+         })
 diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platform/linux/text_system.rs gpui-0.2.2-mdview/src/platform/linux/text_system.rs
 --- gpui-0.2.2/src/platform/linux/text_system.rs
 +++ gpui-0.2.2-mdview/src/platform/linux/text_system.rs
@@ -975,7 +1115,7 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
  };
  
  use itertools::Itertools;
-@@ -21,15 +22,59 @@
+@@ -21,15 +22,61 @@
  
  pub(crate) struct CosmicTextSystem(RwLock<CosmicTextSystemState>);
  
@@ -983,6 +1123,8 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
 +// "Noto Sans Symbols2" and omits "Noto Sans Math", so missing symbols like `✓`
 +// or `≤` fall through to a full scan of every system font (mmapping and parsing
 +// dozens of unrelated fonts permanently into `FontSystem::font_cache`).
++// Keep "Noto Color Emoji" ahead of "Noto Sans Symbols 2" and "Noto Sans Math"
++// so color emoji codepoints aren't intercepted as monochrome outlines.
 +struct LinuxFallback;
 +
 +impl Fallback for LinuxFallback {
@@ -996,10 +1138,10 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
 +            "DejaVu Sans Mono",
 +            "FreeMono",
 +            "Noto Sans Symbols",
++            "Noto Color Emoji",
 +            "Noto Sans Symbols 2",
 +            "Noto Sans Symbols2",
 +            "Noto Sans Math",
-+            "Noto Color Emoji",
 +        ]
 +    }
 +
@@ -1039,7 +1181,7 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
      }
  }
  
-@@ -39,9 +84,11 @@
+@@ -39,9 +86,11 @@
      scratch: ShapeBuffer,
      /// Contains all already loaded fonts, including all faces. Indexed by `FontId`.
      loaded_fonts: Vec<LoadedFont>,
@@ -1054,7 +1196,7 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
  }
  
  struct LoadedFont {
-@@ -53,14 +100,18 @@
+@@ -53,14 +102,18 @@
  impl CosmicTextSystem {
      pub(crate) fn new() -> Self {
          // todo(linux) make font loading non-blocking
@@ -1075,7 +1217,7 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
          }))
      }
  }
-@@ -91,32 +142,22 @@
+@@ -91,32 +144,22 @@
      }
  
      fn font_id(&self, font: &Font) -> Result<FontId> {
@@ -1122,7 +1264,7 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
      }
  
      fn font_metrics(&self, font_id: FontId) -> FontMetrics {
-@@ -203,56 +244,78 @@
+@@ -203,56 +246,78 @@
                  }
              }
          }
@@ -1178,7 +1320,7 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
 +            let ix = font_kit::matching::find_best_match(&candidate_properties, &target)
 +                .context("requested font family contains no font matching the other parameters")?;
 +
-+            let (database_id, postscript_name, _) = candidates.swap_remove(ix);
++            let (database_id, postscript_name, _) = candidates.remove(ix);
 +
 +            if let Some(&font_id) = self
 +                .loaded_face_cache
@@ -1250,21 +1392,39 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
          let conn = Connection::connect_to_env().unwrap();
  
          let (globals, mut event_queue) =
-@@ -498,7 +504,12 @@
-             })
-             .unwrap();
+@@ -482,7 +488,21 @@
  
--        let gpu_context = BladeContext::new().expect("Unable to init GPU context");
+         let event_loop = EventLoop::<WaylandClientStatePtr>::try_new().unwrap();
+ 
+-        let (common, main_receiver) = LinuxCommon::new(event_loop.get_signal());
++        // mdview: overlap font scanning with Vulkan init, but wait to spawn
++        // `LinuxDispatcher`'s worker/timer threads until after `gpu_init` joins
++        // and any lavapipe fallback finishes (so `remove_var` never races with
++        // GPUI threads).
++        let text_system = std::sync::Arc::new(crate::CosmicTextSystem::new());
++
 +        // mdview: if hardware-only Vulkan init failed after we skipped
 +        // lavapipe, re-enable lavapipe and retry automatically.
 +        let gpu_context = BladeContext::init_or_fallback(
 +            gpu_init.join().expect("GPU init thread panicked"),
 +        )
 +        .expect("Unable to init GPU context");
++
++        let (common, main_receiver) =
++            LinuxCommon::new_with_text_system(event_loop.get_signal(), text_system);
  
+         let handle = event_loop.handle();
+         handle
+@@ -498,8 +518,6 @@
+             })
+             .unwrap();
+ 
+-        let gpu_context = BladeContext::new().expect("Unable to init GPU context");
+-
          let seat = seat.unwrap();
          let globals = Globals::new(
-@@ -525,11 +536,17 @@
+             globals,
+@@ -525,11 +543,17 @@
                  move |event, _, client| match event {
                      XDPEvent::WindowAppearance(appearance) => {
                          if let Some(client) = client.0.upgrade() {
@@ -1286,7 +1446,7 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
                                  window.set_appearance(appearance);
                              }
                          }
-@@ -597,6 +614,7 @@
+@@ -597,6 +621,7 @@
              },
              capslock: Capslock { on: false },
              scroll_event_received: false,
@@ -1294,7 +1454,7 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
              axis_source: AxisSource::Wheel,
              mouse_location: None,
              continuous_scroll_delta: None,
-@@ -1725,6 +1743,21 @@
+@@ -1725,6 +1750,21 @@
                      _ => unreachable!(),
                  }
              }
@@ -1316,7 +1476,7 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
              wl_pointer::Event::AxisDiscrete {
                  axis: WEnum::Value(axis),
                  discrete,
-@@ -1785,28 +1818,36 @@
+@@ -1785,28 +1825,36 @@
                      state.scroll_event_received = false;
                      let continuous = state.continuous_scroll_delta.take();
                      let discrete = state.discrete_scroll_delta.take();
@@ -1396,7 +1556,7 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
 diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platform/linux/x11/client.rs gpui-0.2.2-mdview/src/platform/linux/x11/client.rs
 --- gpui-0.2.2/src/platform/linux/x11/client.rs
 +++ gpui-0.2.2-mdview/src/platform/linux/x11/client.rs
-@@ -302,6 +302,9 @@
+@@ -302,30 +302,18 @@
  
  impl X11Client {
      pub(crate) fn new() -> anyhow::Result<Self> {
@@ -1405,8 +1565,36 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
 +        let gpu_init = std::thread::spawn(BladeContext::new);
          let event_loop = EventLoop::try_new()?;
  
-         let (common, main_receiver) = LinuxCommon::new(event_loop.get_signal());
-@@ -411,7 +414,14 @@
+-        let (common, main_receiver) = LinuxCommon::new(event_loop.get_signal());
++        // mdview: overlap font scanning with Vulkan init, but wait to spawn
++        // `LinuxDispatcher`'s worker/timer threads until after `gpu_init` joins
++        // and any lavapipe fallback finishes.
++        let text_system = std::sync::Arc::new(crate::CosmicTextSystem::new());
+ 
+         let handle = event_loop.handle();
+ 
+-        handle
+-            .insert_source(main_receiver, {
+-                let handle = handle.clone();
+-                move |event, _, _: &mut X11Client| {
+-                    if let calloop::channel::Event::Msg(runnable) = event {
+-                        // Insert the runnables as idle callbacks, so we make sure that user-input and X11
+-                        // events have higher priority and runnables are only worked off after the event
+-                        // callbacks.
+-                        handle.insert_idle(|_| {
+-                            runnable.run();
+-                        });
+-                    }
+-                }
+-            })
+-            .map_err(|err| {
+-                anyhow!("Failed to initialize event loop handling of foreground tasks: {err:?}")
+-            })?;
+-
+         let (xcb_connection, x_root_index) = XCBConnection::connect(None)?;
+         xcb_connection.prefetch_extension_information(xkb::X11_EXTENSION_NAME)?;
+         xcb_connection.prefetch_extension_information(randr::X11_EXTENSION_NAME)?;
+@@ -411,7 +399,35 @@
              .to_string();
          let keyboard_layout = LinuxKeyboardLayout::new(layout_name.into());
  
@@ -1419,10 +1607,31 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
 +                .map_err(|_| anyhow::anyhow!("GPU init thread panicked"))?,
 +        )
 +        .context("Unable to init GPU context")?;
++
++        let (common, main_receiver) =
++            LinuxCommon::new_with_text_system(event_loop.get_signal(), text_system);
++
++        handle
++            .insert_source(main_receiver, {
++                let handle = handle.clone();
++                move |event, _, _: &mut X11Client| {
++                    if let calloop::channel::Event::Msg(runnable) = event {
++                        // Insert the runnables as idle callbacks, so we make sure that user-input and X11
++                        // events have higher priority and runnables are only worked off after the event
++                        // callbacks.
++                        handle.insert_idle(|_| {
++                            runnable.run();
++                        });
++                    }
++                }
++            })
++            .map_err(|err| {
++                anyhow!("Failed to initialize event loop handling of foreground tasks: {err:?}")
++            })?;
  
          let resource_database = x11rb::resource_manager::new_from_default(&xcb_connection)
              .context("Failed to create resource database")?;
-@@ -432,24 +442,16 @@
+@@ -432,24 +448,16 @@
              None
          };
  
@@ -1456,7 +1665,7 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
              .map_err(|err| anyhow!("Failed to initialize X11 event source: {err:?}"))?;
  
          handle
-@@ -457,8 +459,20 @@
+@@ -457,8 +465,20 @@
                  move |event, _, client| match event {
                      XDPEvent::WindowAppearance(appearance) => {
                          client.with_common(|common| common.appearance = appearance);
@@ -1479,7 +1688,7 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
                          }
                      }
                      XDPEvent::CursorTheme(_) | XDPEvent::CursorSize(_) => {
-@@ -521,6 +535,16 @@
+@@ -521,6 +541,16 @@
          &self,
          xcb_connection: &XCBConnection,
      ) -> Result<(), EventHandlerError> {
@@ -1496,7 +1705,7 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
          loop {
              let mut events = Vec::new();
              let mut windows_to_refresh = HashSet::new();
-@@ -532,7 +556,11 @@
+@@ -532,7 +562,11 @@
              let mut last_keymap_change_event: Option<Event> = None;
  
              loop {
@@ -1509,7 +1718,7 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
                      Ok(Some(event)) => {
                          match event {
                              Event::Expose(expose_event) => {
-@@ -2489,3 +2517,100 @@
+@@ -2489,3 +2523,100 @@
  fn valid_scale_factor(scale_factor: f32) -> bool {
      scale_factor.is_sign_positive() && scale_factor.is_normal()
  }

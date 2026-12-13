@@ -1342,6 +1342,12 @@ impl Viewer {
     }
 }
 
+/// Whether `MDVIEW_TRACE_STARTUP`'s value asks mdview to exit after printing
+/// the first-frame timing.
+fn trace_startup_quits(mode: &std::ffi::OsStr) -> bool {
+    mode == "quit"
+}
+
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_appearance(window.appearance());
@@ -1354,7 +1360,7 @@ impl Render for Viewer {
                     if let Some(start) = crate::START.get() {
                         eprintln!("first frame: {:?}", start.elapsed());
                     }
-                    if mode == "quit" {
+                    if trace_startup_quits(&mode) {
                         cx.quit();
                         return;
                     }
@@ -1973,5 +1979,12 @@ mod tests {
         let empty = Tab::new(PathBuf::from("/x/e.md"), Ok((markdown::parse(""), None)));
         assert_eq!(empty.list.item_count(), 0);
         assert!(!empty.unmeasured());
+    }
+
+    #[test]
+    fn trace_startup_quits_only_for_quit() {
+        assert!(trace_startup_quits(std::ffi::OsStr::new("quit")));
+        assert!(!trace_startup_quits(std::ffi::OsStr::new("1")));
+        assert!(!trace_startup_quits(std::ffi::OsStr::new("")));
     }
 }

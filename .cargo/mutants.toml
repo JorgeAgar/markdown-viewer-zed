@@ -178,4 +178,8 @@ exclude_re = [
     # (a sibling would come after a shallower parent moved on), so its
     # separator is the same.
     '''^src/selection\.rs:122:51: replace < with <= in Walk<'a>::next_child$''',
+
+    # `trim_heap` is a memory-reclamation hint (`malloc_trim(0)`) with no
+    # observable functional behavior change.
+    '''^src/main\.rs:48:5: replace trim_heap with \(\)$''',
 ]

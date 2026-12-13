@@ -106,12 +106,22 @@ pub(crate) struct LinuxCommon {
 
 impl LinuxCommon {
     pub fn new(signal: LoopSignal) -> (Self, Channel<Runnable>) {
-        let (main_sender, main_receiver) = calloop::channel::channel::<Runnable>();
-
         #[cfg(any(feature = "wayland", feature = "x11"))]
-        let text_system = Arc::new(crate::CosmicTextSystem::new());
+        let text_system: Arc<dyn PlatformTextSystem> = Arc::new(crate::CosmicTextSystem::new());
         #[cfg(not(any(feature = "wayland", feature = "x11")))]
-        let text_system = Arc::new(crate::NoopTextSystem::new());
+        let text_system: Arc<dyn PlatformTextSystem> = Arc::new(crate::NoopTextSystem::new());
+        Self::new_with_text_system(signal, text_system)
+    }
+
+    // mdview: let Wayland/X11 clients build `CosmicTextSystem` while Vulkan
+    // initializes, then spawn `LinuxDispatcher`'s worker/timer threads only
+    // after `gpu_init` joins and any lavapipe fallback finishes.
+    #[cfg_attr(not(any(feature = "wayland", feature = "x11")), allow(dead_code))]
+    pub fn new_with_text_system(
+        signal: LoopSignal,
+        text_system: Arc<dyn PlatformTextSystem>,
+    ) -> (Self, Channel<Runnable>) {
+        let (main_sender, main_receiver) = calloop::channel::channel::<Runnable>();
 
         let callbacks = PlatformHandlers::default();
 
@@ -215,12 +225,18 @@ impl<P: LinuxClient + 'static> Platform for P {
             clippy::disallowed_methods,
             reason = "We are restarting ourselves, using std command thus is fine"
         )]
-        let restart_process = Command::new("/usr/bin/env")
+        let mut restart_cmd = Command::new("/usr/bin/env");
+        restart_cmd
             .arg("bash")
             .arg("-c")
             .arg(script)
-            .process_group(0)
-            .spawn();
+            .process_group(0);
+        // mdview: don't leak our internal VK_LOADER_DRIVERS_DISABLE override to child processes.
+        #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
+        if crate::platform::blade::BladeContext::disabled_lvp() {
+            restart_cmd.env_remove("VK_LOADER_DRIVERS_DISABLE");
+        }
+        let restart_process = restart_cmd.spawn();
 
         match restart_process {
             Ok(_) => self.quit(),
@@ -620,6 +636,11 @@ pub(super) fn open_uri_internal(
                 }
 
                 for mut command in open::commands(uri.to_string()) {
+                    // mdview: don't leak our internal VK_LOADER_DRIVERS_DISABLE override to child processes.
+                    #[cfg(target_os = "linux")]
+                    if crate::platform::blade::BladeContext::disabled_lvp() {
+                        command.env_remove("VK_LOADER_DRIVERS_DISABLE");
+                    }
                     if let Some(token) = activation_token.as_ref() {
                         command.env("XDG_ACTIVATION_TOKEN", token);
                     }
@@ -656,10 +677,20 @@ pub(super) fn reveal_path_internal(
                     Ok(_) => return,
                     Err(e) => log::error!("Failed to open with dbus: {}", e),
                 }
-                if path.is_dir() {
-                    open::that_detached(path).log_err();
+                let target = if path.is_dir() {
+                    path.as_path()
                 } else {
-                    open::that_detached(path.parent().unwrap_or(Path::new(""))).log_err();
+                    path.parent().unwrap_or(Path::new(""))
+                };
+                for mut command in open::commands(target) {
+                    // mdview: don't leak our internal VK_LOADER_DRIVERS_DISABLE override to child processes.
+                    #[cfg(target_os = "linux")]
+                    if crate::platform::blade::BladeContext::disabled_lvp() {
+                        command.env_remove("VK_LOADER_DRIVERS_DISABLE");
+                    }
+                    if smol::process::Command::from(command).spawn().log_err().is_some() {
+                        return;
+                    }
                 }
             }
         })

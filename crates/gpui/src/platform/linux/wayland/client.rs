@@ -488,7 +488,21 @@ impl WaylandClient {
 
         let event_loop = EventLoop::<WaylandClientStatePtr>::try_new().unwrap();
 
-        let (common, main_receiver) = LinuxCommon::new(event_loop.get_signal());
+        // mdview: overlap font scanning with Vulkan init, but wait to spawn
+        // `LinuxDispatcher`'s worker/timer threads until after `gpu_init` joins
+        // and any lavapipe fallback finishes (so `remove_var` never races with
+        // GPUI threads).
+        let text_system = std::sync::Arc::new(crate::CosmicTextSystem::new());
+
+        // mdview: if hardware-only Vulkan init failed after we skipped
+        // lavapipe, re-enable lavapipe and retry automatically.
+        let gpu_context = BladeContext::init_or_fallback(
+            gpu_init.join().expect("GPU init thread panicked"),
+        )
+        .expect("Unable to init GPU context");
+
+        let (common, main_receiver) =
+            LinuxCommon::new_with_text_system(event_loop.get_signal(), text_system);
 
         let handle = event_loop.handle();
         handle
@@ -503,13 +517,6 @@ impl WaylandClient {
                 }
             })
             .unwrap();
-
-        // mdview: if hardware-only Vulkan init failed after we skipped
-        // lavapipe, re-enable lavapipe and retry automatically.
-        let gpu_context = BladeContext::init_or_fallback(
-            gpu_init.join().expect("GPU init thread panicked"),
-        )
-        .expect("Unable to init GPU context");
 
         let seat = seat.unwrap();
         let globals = Globals::new(

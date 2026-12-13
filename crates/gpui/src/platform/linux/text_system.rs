@@ -26,6 +26,8 @@ pub(crate) struct CosmicTextSystem(RwLock<CosmicTextSystemState>);
 // "Noto Sans Symbols2" and omits "Noto Sans Math", so missing symbols like `✓`
 // or `≤` fall through to a full scan of every system font (mmapping and parsing
 // dozens of unrelated fonts permanently into `FontSystem::font_cache`).
+// Keep "Noto Color Emoji" ahead of "Noto Sans Symbols 2" and "Noto Sans Math"
+// so color emoji codepoints aren't intercepted as monochrome outlines.
 struct LinuxFallback;
 
 impl Fallback for LinuxFallback {
@@ -39,10 +41,10 @@ impl Fallback for LinuxFallback {
             "DejaVu Sans Mono",
             "FreeMono",
             "Noto Sans Symbols",
+            "Noto Color Emoji",
             "Noto Sans Symbols 2",
             "Noto Sans Symbols2",
             "Noto Sans Math",
-            "Noto Color Emoji",
         ]
     }
 
@@ -285,7 +287,7 @@ impl CosmicTextSystemState {
             let ix = font_kit::matching::find_best_match(&candidate_properties, &target)
                 .context("requested font family contains no font matching the other parameters")?;
 
-            let (database_id, postscript_name, _) = candidates.swap_remove(ix);
+            let (database_id, postscript_name, _) = candidates.remove(ix);
 
             if let Some(&font_id) = self
                 .loaded_face_cache

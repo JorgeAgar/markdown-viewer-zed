@@ -33,7 +33,7 @@ impl BladeContext {
         if USER_VARS.iter().any(|k| std::env::var_os(k).is_some()) {
             return;
         }
-        if has_accessible_render_node() && has_hardware_vulkan_icd() {
+        if has_matching_hardware_gpu_and_icd() {
             // SAFETY: caller ensures single-threaded invocation before worker
             // threads are spawned.
             unsafe {
@@ -43,10 +43,18 @@ impl BladeContext {
         }
     }
 
+    /// mdview: true while we have `VK_LOADER_DRIVERS_DISABLE=*lvp*` set in our
+    /// environment, so child processes spawned by GPUI can strip it instead of
+    /// inheriting it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn disabled_lvp() -> bool {
+        DISABLED_LVP.load(Ordering::Acquire)
+    }
+
     /// mdview: if hardware Vulkan initialization failed after
     /// `prefer_hardware_vulkan()`, clear our `VK_LOADER_DRIVERS_DISABLE` and
     /// retry so systems without a working hardware Vulkan driver still fall
-    /// back to lavapipe.
+    /// back to lavapipe. Called before `LinuxDispatcher` spawns worker threads.
     #[cfg(target_os = "linux")]
     pub(crate) fn init_or_fallback(first: anyhow::Result<Self>) -> anyhow::Result<Self> {
         if first.is_ok() {
@@ -61,7 +69,7 @@ impl BladeContext {
         first
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "freebsd")]
     pub(crate) fn init_or_fallback(first: anyhow::Result<Self>) -> anyhow::Result<Self> {
         first
     }
@@ -94,12 +102,13 @@ impl BladeContext {
 }
 
 #[cfg(target_os = "linux")]
-fn has_accessible_render_node() -> bool {
+fn accessible_render_node_vendors() -> Vec<Option<String>> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let Ok(entries) = std::fs::read_dir("/dev/dri") else {
-        return false;
+        return Vec::new();
     };
+    let mut vendors = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         if !name.as_bytes().starts_with(b"renderD") {
@@ -108,10 +117,15 @@ fn has_accessible_render_node() -> bool {
         if let Ok(cpath) = CString::new(entry.path().as_os_str().as_bytes())
             && unsafe { libc::access(cpath.as_ptr(), libc::R_OK | libc::W_OK) } == 0
         {
-            return true;
+            let vendor = name.to_str().and_then(|node| {
+                std::fs::read_to_string(format!("/sys/class/drm/{node}/device/vendor"))
+                    .ok()
+                    .map(|s| s.trim().to_ascii_lowercase())
+            });
+            vendors.push(vendor);
         }
     }
-    false
+    vendors
 }
 
 #[cfg(target_os = "linux")]
@@ -126,8 +140,36 @@ fn is_hardware_vulkan_icd_filename(name: &str) -> bool {
         || lower.contains("llvmpipe"))
 }
 
+/// mdview: match an accessible DRM render node's PCI vendor ID (when present)
+/// against Vulkan ICD filenames so VMs (virtio-gpu, qxl, bochs, VMware,
+/// VirtualBox) with distro-installed hardware ICDs don't disable lavapipe.
 #[cfg(target_os = "linux")]
-fn has_hardware_vulkan_icd() -> bool {
+fn icd_matches_vendor(icd_filename: &str, vendor: Option<&str>) -> bool {
+    if !is_hardware_vulkan_icd_filename(icd_filename) {
+        return false;
+    }
+    let lower = icd_filename.to_ascii_lowercase();
+    match vendor {
+        Some("0x8086") => lower.contains("intel"),
+        Some("0x1002") => lower.contains("radeon") || lower.contains("amd"),
+        Some("0x10de") => {
+            lower.contains("nvidia") || lower.contains("nouveau") || lower.contains("nvk")
+        }
+        // Non-PCI GPUs (e.g. ARM SoCs: broadcom, panfrost, freedreno/turnip)
+        // don't expose a PCI vendor file; accept any non-software ICD.
+        None => true,
+        // Unknown or VM PCI vendors (virtio 0x1af4, qxl 0x1b36, bochs 0x1234,
+        // vmware 0x15ad, virtualbox 0x80ee, etc.): keep lavapipe enabled.
+        Some(_) => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn has_matching_hardware_gpu_and_icd() -> bool {
+    let vendors = accessible_render_node_vendors();
+    if vendors.is_empty() {
+        return false;
+    }
     let mut dirs: Vec<std::path::PathBuf> = vec![
         "/etc/vulkan/icd.d".into(),
         "/usr/share/vulkan/icd.d".into(),
@@ -143,10 +185,12 @@ fn has_hardware_vulkan_icd() -> bool {
             continue;
         };
         for entry in entries.flatten() {
-            if entry
-                .file_name()
-                .to_str()
-                .is_some_and(is_hardware_vulkan_icd_filename)
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if vendors
+                .iter()
+                .any(|v| icd_matches_vendor(&name, v.as_deref()))
             {
                 return true;
             }
@@ -200,7 +244,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn test_is_hardware_vulkan_icd_filename() {
-        use super::is_hardware_vulkan_icd_filename;
+        use super::{icd_matches_vendor, is_hardware_vulkan_icd_filename};
         assert!(is_hardware_vulkan_icd_filename("intel_icd.json"));
         assert!(is_hardware_vulkan_icd_filename("radeon_icd.x86_64.json"));
         assert!(is_hardware_vulkan_icd_filename("nvidia_icd.json"));
@@ -210,5 +254,16 @@ mod tests {
         assert!(!is_hardware_vulkan_icd_filename("softpipe.json"));
         assert!(!is_hardware_vulkan_icd_filename("llvmpipe_icd.json"));
         assert!(!is_hardware_vulkan_icd_filename("intel_icd.txt"));
+
+        assert!(icd_matches_vendor("intel_icd.json", Some("0x8086")));
+        assert!(!icd_matches_vendor("radeon_icd.json", Some("0x8086")));
+        assert!(icd_matches_vendor("radeon_icd.x86_64.json", Some("0x1002")));
+        assert!(icd_matches_vendor("nvidia_icd.json", Some("0x10de")));
+        assert!(icd_matches_vendor("nouveau_icd.json", Some("0x10de")));
+        // VM GPU with distro-installed Intel ICD must not disable lavapipe.
+        assert!(!icd_matches_vendor("intel_icd.json", Some("0x1af4")));
+        // Non-PCI ARM/SoC GPU with a hardware ICD.
+        assert!(icd_matches_vendor("broadcom_icd.json", None));
+        assert!(!icd_matches_vendor("lvp_icd.json", None));
     }
 }

@@ -1216,6 +1216,37 @@ fn fallback_keeps_first_face_on_exact_tie_and_beats_higher_lower_bound() {
     );
     face(&mut db, "AMS-Regular", "Other", Style::Normal, 700, true);
     assert_eq!(fallback(db, CHECK, base), Some(first));
+
+    // Two tied upright faces that both cover Latin ('a') for an italic base:
+    // their metadata lower bound is strictly less than `best_key` (because
+    // `lb.1 == false < true`), so the loop reaches the second face and must
+    // still keep the first one (`<`, not `<=`).
+    let mut db = Database::new();
+    let base = face(
+        &mut db,
+        "Main-Italic",
+        "Test Sans",
+        Style::Italic,
+        400,
+        false,
+    );
+    let first = face(
+        &mut db,
+        "Main-Regular",
+        "Other Sans",
+        Style::Normal,
+        400,
+        false,
+    );
+    face(
+        &mut db,
+        "Main-Regular",
+        "Other Sans",
+        Style::Normal,
+        400,
+        false,
+    );
+    assert_eq!(fallback(db, ARROW, base), Some(first));
 }
 
 #[test]

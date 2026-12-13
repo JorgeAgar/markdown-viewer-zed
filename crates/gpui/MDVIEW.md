@@ -165,8 +165,10 @@ Symbols 2"` as `"Noto Sans Symbols2"` and omits `"Noto Sans Math"`, causing
 characters such as `✓` and `≤` to fall through to a full scan of every system
 font and permanently mmap/parse dozens of unrelated fonts in `FontSystem`'s
 cache. `CosmicTextSystem::new` installs a `LinuxFallback` wrapper adding
-`"Noto Sans Symbols 2"`, `"Noto Sans Math"`, and `"Liberation Sans"` (reusing
-`unicode-script`, which is already in `cosmic-text`'s dependency tree).
+`"Noto Sans Symbols 2"`, `"Noto Sans Math"`, and `"Liberation Sans"` (with
+`"Noto Color Emoji"` kept ahead of `"Noto Sans Symbols 2"` and
+`"Noto Sans Math"` so color emoji aren't intercepted as monochrome outlines;
+reuses `unicode-script`, which is already in `cosmic-text`'s dependency tree).
 
 ## 13. Right-size the element arena and drop overflow chunks
 
@@ -196,16 +198,22 @@ call and freed on resize or destroy.
 
 ## 16. Skip loading lavapipe when a hardware Vulkan driver is available
 
-`platform/blade/blade_context.rs`, `platform.rs`, `platform/linux/wayland/client.rs`, `platform/linux/x11/client.rs`
+`platform/blade/blade_context.rs`, `platform.rs`, `platform/linux/platform.rs`, `platform/linux/wayland/client.rs`, `platform/linux/x11/client.rs`
 
 During `vkCreateInstance`, the Khronos Vulkan loader `dlopen`s every installed
 ICD including Mesa's software renderer (`libvulkan_lvp.so` + `libLLVM.so`,
 ~19 MiB RSS), even when a hardware GPU is selected. `prefer_hardware_vulkan()`
 (called at startup before spawning threads) sets `VK_LOADER_DRIVERS_DISABLE=*lvp*`
-when no user Vulkan driver env var is set and both an accessible `/dev/dri/renderD*`
-node and a non-software Vulkan ICD manifest exist. If hardware Vulkan
-initialization still fails, `BladeContext::init_or_fallback` clears the variable
-and retries with lavapipe automatically.
+when no user Vulkan driver env var is set and an accessible `/dev/dri/renderD*`
+node matches a non-software Vulkan ICD manifest for its PCI vendor (preventing
+VMs with distro-installed hardware ICDs from disabling lavapipe).
+`WaylandClient::new` and `X11Client::new` defer spawning `LinuxDispatcher`'s
+worker and timer threads until after `BladeContext::init_or_fallback` finishes
+(while still overlapping `CosmicTextSystem::new` with Vulkan init), so if
+hardware Vulkan initialization fails, clearing the variable and retrying with
+lavapipe never races with GPUI threads. Child processes spawned by Linux
+platform helpers (`open_uri_internal`, `reveal_path_internal`, `restart`) strip
+`VK_LOADER_DRIVERS_DISABLE` so the override never leaks to external apps.
 
 ## 17. Drop the unused AVIF encoder feature from `image`
 
