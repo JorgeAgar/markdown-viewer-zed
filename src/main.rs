@@ -72,10 +72,26 @@ fn main() {
     let owns_socket = listener.is_some();
 
     #[cfg(target_os = "linux")]
-    gpui::prefer_hardware_vulkan();
+    let disabled_lvp = gpui::prefer_hardware_vulkan();
 
     // Parse in parallel with GPUI start-up.
-    let preload = std::thread::spawn(move || paths.into_iter().map(viewer::load).collect());
+    let preload = std::sync::Arc::new(std::sync::Mutex::new(Some(std::thread::spawn(move || {
+        paths.into_iter().map(viewer::load).collect::<Vec<_>>()
+    }))));
+    let preloaded = std::sync::Arc::new(std::sync::Mutex::new(None::<Vec<viewer::Loaded>>));
+    #[cfg(target_os = "linux")]
+    if disabled_lvp {
+        let preload_join = preload.clone();
+        let preloaded_slot = preloaded.clone();
+        // Join `preload` before GPUI clears `VK_LOADER_DRIVERS_DISABLE` on the
+        // rare hardware-Vulkan-failure fallback path so `remove_var` runs with
+        // no other threads alive.
+        gpui::set_before_vulkan_fallback(move || {
+            if let Some(handle) = preload_join.lock().unwrap().take() {
+                *preloaded_slot.lock().unwrap() = Some(handle.join().unwrap_or_default());
+            }
+        });
+    }
 
     let (tx, rx) = mpsc::unbounded::<Vec<PathBuf>>();
     let app = Application::new().with_http_client(std::sync::Arc::new(http::ImageHttpClient));
@@ -127,7 +143,18 @@ fn main() {
         })
         .detach();
 
-        let loaded = preload.join().unwrap_or_default();
+        let loaded = preloaded
+            .lock()
+            .unwrap()
+            .take()
+            .or_else(|| {
+                preload
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .map(|handle| handle.join().unwrap_or_default())
+            })
+            .unwrap_or_default();
         let window = open_viewer(loaded, cx);
         #[cfg(target_os = "macos")]
         cx.activate(true);

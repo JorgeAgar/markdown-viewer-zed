@@ -251,7 +251,7 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/eleme
 diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platform/blade/blade_context.rs gpui-0.2.2-mdview/src/platform/blade/blade_context.rs
 --- gpui-0.2.2/src/platform/blade/blade_context.rs
 +++ gpui-0.2.2-mdview/src/platform/blade/blade_context.rs
-@@ -1,14 +1,79 @@
+@@ -1,14 +1,106 @@
  use anyhow::Context as _;
  use blade_graphics as gpu;
  use std::sync::Arc;
@@ -260,9 +260,13 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
  use util::ResultExt;
  
 +// mdview: remember if we set `VK_LOADER_DRIVERS_DISABLE=*lvp*` so we can
-+// transparently fall back to lavapipe if hardware Vulkan initialization fails.
++// transparently fall back to lavapipe if hardware Vulkan initialization fails,
++// and let callers join any pre-startup threads before `remove_var` runs.
 +#[cfg(target_os = "linux")]
 +static DISABLED_LVP: AtomicBool = AtomicBool::new(false);
++#[cfg(target_os = "linux")]
++static BEFORE_FALLBACK: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>> =
++    parking_lot::Mutex::new(None);
 +
  #[cfg_attr(target_os = "macos", derive(Clone))]
  pub struct BladeContext {
@@ -271,21 +275,25 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
  
  impl BladeContext {
 +    /// mdview: avoid loading Mesa's software Vulkan ICD (lavapipe + libLLVM,
-+    /// ~18 MiB RSS) when an accessible hardware DRM render node and a
++    /// ~18 MiB RSS) when an accessible hardware DRM render node and a matching
 +    /// non-software Vulkan ICD manifest are present and the user hasn't
-+    /// configured Vulkan driver selection. Must be called before spawning
-+    /// threads that read environment variables.
++    /// configured Vulkan driver selection. Returns `true` if lavapipe was
++    /// disabled. Must be called before spawning threads that read environment
++    /// variables.
 +    #[cfg(target_os = "linux")]
-+    pub fn prefer_hardware_vulkan() {
++    pub fn prefer_hardware_vulkan() -> bool {
 +        const USER_VARS: &[&str] = &[
 +            "VK_ICD_FILENAMES",
 +            "VK_DRIVER_FILES",
++            "VK_ADD_DRIVER_FILES",
++            "VK_ADD_ICD_FILENAMES",
 +            "VK_LOADER_DRIVERS_SELECT",
 +            "VK_LOADER_DRIVERS_DISABLE",
++            "MESA_VK_DEVICE_SELECT",
 +            "ZED_DEVICE_ID",
 +        ];
 +        if USER_VARS.iter().any(|k| std::env::var_os(k).is_some()) {
-+            return;
++            return false;
 +        }
 +        if has_matching_hardware_gpu_and_icd() {
 +            // SAFETY: caller ensures single-threaded invocation before worker
@@ -294,7 +302,17 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
 +                std::env::set_var("VK_LOADER_DRIVERS_DISABLE", "*lvp*");
 +            }
 +            DISABLED_LVP.store(true, Ordering::Release);
++            return true;
 +        }
++        false
++    }
++
++    /// mdview: register a callback to join any caller-owned startup threads
++    /// before `init_or_fallback` calls `remove_var` if hardware Vulkan fails.
++    /// Dropped without running when hardware Vulkan succeeds.
++    #[cfg(target_os = "linux")]
++    pub fn set_before_vulkan_fallback(wait: impl FnOnce() + Send + 'static) {
++        *BEFORE_FALLBACK.lock() = Some(Box::new(wait));
 +    }
 +
 +    /// mdview: true while we have `VK_LOADER_DRIVERS_DISABLE=*lvp*` set in our
@@ -306,15 +324,24 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
 +    }
 +
 +    /// mdview: if hardware Vulkan initialization failed after
-+    /// `prefer_hardware_vulkan()`, clear our `VK_LOADER_DRIVERS_DISABLE` and
-+    /// retry so systems without a working hardware Vulkan driver still fall
-+    /// back to lavapipe. Called before `LinuxDispatcher` spawns worker threads.
++    /// `prefer_hardware_vulkan()`, join any caller startup threads via
++    /// `BEFORE_FALLBACK`, clear our `VK_LOADER_DRIVERS_DISABLE`, and retry so
++    /// systems without a working hardware Vulkan driver still fall back to
++    /// lavapipe without racing any other thread. Called before `LinuxDispatcher`
++    /// spawns worker threads.
 +    #[cfg(target_os = "linux")]
 +    pub(crate) fn init_or_fallback(first: anyhow::Result<Self>) -> anyhow::Result<Self> {
++        let before_fallback = BEFORE_FALLBACK.lock().take();
 +        if first.is_ok() {
 +            return first;
 +        }
 +        if DISABLED_LVP.swap(false, Ordering::AcqRel) {
++            if let Some(wait) = before_fallback {
++                wait();
++            }
++            // SAFETY: `gpu_init` has joined, `LinuxDispatcher` has not spawned
++            // its threads yet, and `before_fallback` joined any caller startup
++            // threads, so no other threads are reading the environment.
 +            unsafe {
 +                std::env::remove_var("VK_LOADER_DRIVERS_DISABLE");
 +            }
@@ -331,7 +358,7 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
      pub fn new() -> anyhow::Result<Self> {
          let device_id_forced = match std::env::var("ZED_DEVICE_ID") {
              Ok(val) => parse_pci_id(&val)
-@@ -36,6 +101,104 @@
+@@ -36,6 +128,119 @@
      }
  }
  
@@ -389,9 +416,24 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
 +        Some("0x10de") => {
 +            lower.contains("nvidia") || lower.contains("nouveau") || lower.contains("nvk")
 +        }
-+        // Non-PCI GPUs (e.g. ARM SoCs: broadcom, panfrost, freedreno/turnip)
-+        // don't expose a PCI vendor file; accept any non-software ICD.
-+        None => true,
++        // Non-PCI GPUs (e.g. ARM/Apple SoCs) don't expose a PCI vendor file;
++        // match only known non-PCI SoC ICDs so virtual DRM nodes like `vgem` or
++        // `vkms` on x86_64 don't match PCI/VM ICDs.
++        None => [
++            "broadcom",
++            "v3dv",
++            "panfrost",
++            "freedreno",
++            "turnip",
++            "asahi",
++            "honeykrisp",
++            "imagination",
++            "powervr",
++            "lima",
++            "etnaviv",
++        ]
++        .iter()
++        .any(|soc| lower.contains(soc)),
 +        // Unknown or VM PCI vendors (virtio 0x1af4, qxl 0x1b36, bochs 0x1234,
 +        // vmware 0x15ad, virtualbox 0x80ee, etc.): keep lavapipe enabled.
 +        Some(_) => false,
@@ -436,7 +478,7 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
  fn parse_pci_id(id: &str) -> anyhow::Result<u32> {
      let mut id = id.trim();
  
-@@ -77,4 +240,30 @@
+@@ -77,4 +282,34 @@
              parse_pci_id(&format!("{:#X}", 0x1234)).unwrap(),
          );
      }
@@ -462,8 +504,12 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
 +        assert!(icd_matches_vendor("nouveau_icd.json", Some("0x10de")));
 +        // VM GPU with distro-installed Intel ICD must not disable lavapipe.
 +        assert!(!icd_matches_vendor("intel_icd.json", Some("0x1af4")));
-+        // Non-PCI ARM/SoC GPU with a hardware ICD.
++        // Non-PCI ARM/SoC GPU with a SoC ICD matches, while virtual DRM nodes
++        // (e.g. vgem/vkms with no PCI vendor) must not match PCI/VM ICDs.
 +        assert!(icd_matches_vendor("broadcom_icd.json", None));
++        assert!(icd_matches_vendor("panfrost_icd.aarch64.json", None));
++        assert!(!icd_matches_vendor("intel_icd.x86_64.json", None));
++        assert!(!icd_matches_vendor("virtio_icd.x86_64.json", None));
 +        assert!(!icd_matches_vendor("lvp_icd.json", None));
 +    }
  }
@@ -985,7 +1031,7 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
 diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platform/linux/platform.rs gpui-0.2.2-mdview/src/platform/linux/platform.rs
 --- gpui-0.2.2/src/platform/linux/platform.rs
 +++ gpui-0.2.2-mdview/src/platform/linux/platform.rs
-@@ -106,12 +106,22 @@
+@@ -106,12 +106,21 @@
  
  impl LinuxCommon {
      pub fn new(signal: LoopSignal) -> (Self, Channel<Runnable>) {
@@ -1003,7 +1049,6 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
 +    // mdview: let Wayland/X11 clients build `CosmicTextSystem` while Vulkan
 +    // initializes, then spawn `LinuxDispatcher`'s worker/timer threads only
 +    // after `gpu_init` joins and any lavapipe fallback finishes.
-+    #[cfg_attr(not(any(feature = "wayland", feature = "x11")), allow(dead_code))]
 +    pub fn new_with_text_system(
 +        signal: LoopSignal,
 +        text_system: Arc<dyn PlatformTextSystem>,
@@ -1012,7 +1057,7 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
  
          let callbacks = PlatformHandlers::default();
  
-@@ -215,12 +225,18 @@
+@@ -215,12 +224,18 @@
              clippy::disallowed_methods,
              reason = "We are restarting ourselves, using std command thus is fine"
          )]
@@ -1034,7 +1079,7 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
  
          match restart_process {
              Ok(_) => self.quit(),
-@@ -309,16 +325,25 @@
+@@ -309,16 +324,25 @@
                      "Open File"
                  };
  
@@ -1064,7 +1109,24 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
                      Ok(request) => request,
                      Err(err) => {
                          let result = match err {
-@@ -611,6 +636,11 @@
+@@ -422,8 +446,14 @@
+         let path = path.to_owned();
+         self.background_executor()
+             .spawn(async move {
+-                let _ = smol::process::Command::new("xdg-open")
+-                    .arg(path)
++                let mut cmd = smol::process::Command::new("xdg-open");
++                cmd.arg(path);
++                // mdview: don't leak our internal VK_LOADER_DRIVERS_DISABLE override to child processes.
++                #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
++                if crate::platform::blade::BladeContext::disabled_lvp() {
++                    cmd.env_remove("VK_LOADER_DRIVERS_DISABLE");
++                }
++                let _ = cmd
+                     .spawn()
+                     .context("invoking xdg-open")
+                     .log_err()?
+@@ -611,6 +641,11 @@
                  }
  
                  for mut command in open::commands(uri.to_string()) {
@@ -1076,7 +1138,7 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
                      if let Some(token) = activation_token.as_ref() {
                          command.env("XDG_ACTIVATION_TOKEN", token);
                      }
-@@ -647,10 +677,20 @@
+@@ -647,10 +682,50 @@
                      Ok(_) => return,
                      Err(e) => log::error!("Failed to open with dbus: {}", e),
                  }
@@ -1088,13 +1150,43 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
 -                    open::that_detached(path.parent().unwrap_or(Path::new(""))).log_err();
 +                    path.parent().unwrap_or(Path::new(""))
 +                };
++                // mdview: match `open::that_detached` (null stdio, new session
++                // via `setsid`, and nonzero-exit fallback across launchers)
++                // while stripping our internal VK_LOADER_DRIVERS_DISABLE override.
 +                for mut command in open::commands(target) {
-+                    // mdview: don't leak our internal VK_LOADER_DRIVERS_DISABLE override to child processes.
++                    use std::os::unix::process::CommandExt as _;
++                    use std::process::Stdio;
++                    command
++                        .stdin(Stdio::null())
++                        .stdout(Stdio::null())
++                        .stderr(Stdio::null());
 +                    #[cfg(target_os = "linux")]
 +                    if crate::platform::blade::BladeContext::disabled_lvp() {
 +                        command.env_remove("VK_LOADER_DRIVERS_DISABLE");
 +                    }
-+                    if smol::process::Command::from(command).spawn().log_err().is_some() {
++                    unsafe {
++                        command.pre_exec(|| {
++                            if libc::setsid() == -1 {
++                                return Err(std::io::Error::last_os_error());
++                            }
++                            Ok(())
++                        });
++                    }
++                    let Ok(mut child) = smol::process::Command::from(command).spawn() else {
++                        continue;
++                    };
++                    let deadline = std::time::Instant::now() + Duration::from_millis(250);
++                    let succeeded = loop {
++                        match child.try_status() {
++                            Ok(Some(status)) => break status.success(),
++                            Ok(None) if std::time::Instant::now() >= deadline => break true,
++                            Ok(None) => {
++                                smol::Timer::after(Duration::from_millis(10)).await;
++                            }
++                            Err(_) => break true,
++                        }
++                    };
++                    if succeeded {
 +                        return;
 +                    }
                  }
@@ -1972,24 +2064,35 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
 diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platform.rs gpui-0.2.2-mdview/src/platform.rs
 --- gpui-0.2.2/src/platform.rs
 +++ gpui-0.2.2-mdview/src/platform.rs
-@@ -17,6 +17,16 @@
+@@ -17,6 +17,27 @@
  ))]
  mod blade;
  
 +// mdview: expose hardware Vulkan preference so callers can skip loading
-+// lavapipe (and libLLVM) before spawning threads when a hardware GPU is ready.
++// lavapipe (and libLLVM) before spawning threads when a hardware GPU is ready,
++// and register a join hook if they spawn startup threads before `Application::new`.
 +/// Avoids loading Mesa's software Vulkan ICD (lavapipe) when an accessible
-+/// hardware GPU and non-software Vulkan ICD are present. Must be called before
-+/// spawning threads that read environment variables.
++/// hardware GPU matches a non-software Vulkan ICD. Returns `true` if lavapipe
++/// was disabled. Must be called before spawning threads that read environment
++/// variables.
 +#[cfg(all(target_os = "linux", any(feature = "x11", feature = "wayland")))]
-+pub fn prefer_hardware_vulkan() {
-+    blade::BladeContext::prefer_hardware_vulkan();
++pub fn prefer_hardware_vulkan() -> bool {
++    blade::BladeContext::prefer_hardware_vulkan()
++}
++
++/// Registers a callback invoked only if hardware Vulkan initialization fails
++/// after [`prefer_hardware_vulkan`] disabled lavapipe, so callers can join
++/// any startup threads they spawned before `VK_LOADER_DRIVERS_DISABLE` is
++/// cleared.
++#[cfg(all(target_os = "linux", any(feature = "x11", feature = "wayland")))]
++pub fn set_before_vulkan_fallback(wait: impl FnOnce() + Send + 'static) {
++    blade::BladeContext::set_before_vulkan_fallback(wait);
 +}
 +
  #[cfg(any(test, feature = "test-support"))]
  mod test;
  
-@@ -1181,6 +1191,15 @@
+@@ -1181,6 +1202,15 @@
      pub window_min_size: Option<Size<Pixels>>,
      #[cfg(target_os = "macos")]
      pub tabbing_identifier: Option<String>,
@@ -2005,7 +2108,7 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
  }
  
  /// Represents the status of how a window should be opened.
-@@ -1336,6 +1355,9 @@
+@@ -1336,6 +1366,9 @@
      pub multiple: bool,
      /// The prompt to show to a user when selecting a path
      pub prompt: Option<SharedString>,

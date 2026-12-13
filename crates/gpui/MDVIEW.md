@@ -204,16 +204,19 @@ During `vkCreateInstance`, the Khronos Vulkan loader `dlopen`s every installed
 ICD including Mesa's software renderer (`libvulkan_lvp.so` + `libLLVM.so`,
 ~19 MiB RSS), even when a hardware GPU is selected. `prefer_hardware_vulkan()`
 (called at startup before spawning threads) sets `VK_LOADER_DRIVERS_DISABLE=*lvp*`
-when no user Vulkan driver env var is set and an accessible `/dev/dri/renderD*`
-node matches a non-software Vulkan ICD manifest for its PCI vendor (preventing
-VMs with distro-installed hardware ICDs from disabling lavapipe).
-`WaylandClient::new` and `X11Client::new` defer spawning `LinuxDispatcher`'s
-worker and timer threads until after `BladeContext::init_or_fallback` finishes
-(while still overlapping `CosmicTextSystem::new` with Vulkan init), so if
-hardware Vulkan initialization fails, clearing the variable and retrying with
-lavapipe never races with GPUI threads. Child processes spawned by Linux
-platform helpers (`open_uri_internal`, `reveal_path_internal`, `restart`) strip
-`VK_LOADER_DRIVERS_DISABLE` so the override never leaks to external apps.
+when no user Vulkan driver env var (`VK_*`, `MESA_VK_DEVICE_SELECT`,
+`ZED_DEVICE_ID`) is set and an accessible `/dev/dri/renderD*` node matches a
+non-software Vulkan ICD manifest for its PCI vendor (or a known non-PCI SoC ICD
+when no PCI vendor file exists, preventing VMs and `vgem`/`vkms` nodes from
+disabling lavapipe). `WaylandClient::new` and `X11Client::new` defer spawning
+`LinuxDispatcher`'s worker and timer threads until after
+`BladeContext::init_or_fallback` finishes (while still overlapping
+`CosmicTextSystem::new` with Vulkan init), and `set_before_vulkan_fallback`
+lets callers join any pre-startup threads before `remove_var` clears the
+override on hardware-init failure so no other thread is alive. Child processes
+spawned by Linux platform helpers (`open_with_system`, `open_uri_internal`,
+`reveal_path_internal`, `restart`) strip `VK_LOADER_DRIVERS_DISABLE` so the
+override never leaks to external apps.
 
 ## 17. Drop the unused AVIF encoder feature from `image`
 

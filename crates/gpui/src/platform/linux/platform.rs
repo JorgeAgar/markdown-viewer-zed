@@ -116,7 +116,6 @@ impl LinuxCommon {
     // mdview: let Wayland/X11 clients build `CosmicTextSystem` while Vulkan
     // initializes, then spawn `LinuxDispatcher`'s worker/timer threads only
     // after `gpu_init` joins and any lavapipe fallback finishes.
-    #[cfg_attr(not(any(feature = "wayland", feature = "x11")), allow(dead_code))]
     pub fn new_with_text_system(
         signal: LoopSignal,
         text_system: Arc<dyn PlatformTextSystem>,
@@ -447,8 +446,14 @@ impl<P: LinuxClient + 'static> Platform for P {
         let path = path.to_owned();
         self.background_executor()
             .spawn(async move {
-                let _ = smol::process::Command::new("xdg-open")
-                    .arg(path)
+                let mut cmd = smol::process::Command::new("xdg-open");
+                cmd.arg(path);
+                // mdview: don't leak our internal VK_LOADER_DRIVERS_DISABLE override to child processes.
+                #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
+                if crate::platform::blade::BladeContext::disabled_lvp() {
+                    cmd.env_remove("VK_LOADER_DRIVERS_DISABLE");
+                }
+                let _ = cmd
                     .spawn()
                     .context("invoking xdg-open")
                     .log_err()?
@@ -682,13 +687,43 @@ pub(super) fn reveal_path_internal(
                 } else {
                     path.parent().unwrap_or(Path::new(""))
                 };
+                // mdview: match `open::that_detached` (null stdio, new session
+                // via `setsid`, and nonzero-exit fallback across launchers)
+                // while stripping our internal VK_LOADER_DRIVERS_DISABLE override.
                 for mut command in open::commands(target) {
-                    // mdview: don't leak our internal VK_LOADER_DRIVERS_DISABLE override to child processes.
+                    use std::os::unix::process::CommandExt as _;
+                    use std::process::Stdio;
+                    command
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null());
                     #[cfg(target_os = "linux")]
                     if crate::platform::blade::BladeContext::disabled_lvp() {
                         command.env_remove("VK_LOADER_DRIVERS_DISABLE");
                     }
-                    if smol::process::Command::from(command).spawn().log_err().is_some() {
+                    unsafe {
+                        command.pre_exec(|| {
+                            if libc::setsid() == -1 {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                            Ok(())
+                        });
+                    }
+                    let Ok(mut child) = smol::process::Command::from(command).spawn() else {
+                        continue;
+                    };
+                    let deadline = std::time::Instant::now() + Duration::from_millis(250);
+                    let succeeded = loop {
+                        match child.try_status() {
+                            Ok(Some(status)) => break status.success(),
+                            Ok(None) if std::time::Instant::now() >= deadline => break true,
+                            Ok(None) => {
+                                smol::Timer::after(Duration::from_millis(10)).await;
+                            }
+                            Err(_) => break true,
+                        }
+                    };
+                    if succeeded {
                         return;
                     }
                 }

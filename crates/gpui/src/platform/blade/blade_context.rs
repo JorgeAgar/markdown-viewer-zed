@@ -6,9 +6,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use util::ResultExt;
 
 // mdview: remember if we set `VK_LOADER_DRIVERS_DISABLE=*lvp*` so we can
-// transparently fall back to lavapipe if hardware Vulkan initialization fails.
+// transparently fall back to lavapipe if hardware Vulkan initialization fails,
+// and let callers join any pre-startup threads before `remove_var` runs.
 #[cfg(target_os = "linux")]
 static DISABLED_LVP: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "linux")]
+static BEFORE_FALLBACK: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    parking_lot::Mutex::new(None);
 
 #[cfg_attr(target_os = "macos", derive(Clone))]
 pub struct BladeContext {
@@ -17,21 +21,25 @@ pub struct BladeContext {
 
 impl BladeContext {
     /// mdview: avoid loading Mesa's software Vulkan ICD (lavapipe + libLLVM,
-    /// ~18 MiB RSS) when an accessible hardware DRM render node and a
+    /// ~18 MiB RSS) when an accessible hardware DRM render node and a matching
     /// non-software Vulkan ICD manifest are present and the user hasn't
-    /// configured Vulkan driver selection. Must be called before spawning
-    /// threads that read environment variables.
+    /// configured Vulkan driver selection. Returns `true` if lavapipe was
+    /// disabled. Must be called before spawning threads that read environment
+    /// variables.
     #[cfg(target_os = "linux")]
-    pub fn prefer_hardware_vulkan() {
+    pub fn prefer_hardware_vulkan() -> bool {
         const USER_VARS: &[&str] = &[
             "VK_ICD_FILENAMES",
             "VK_DRIVER_FILES",
+            "VK_ADD_DRIVER_FILES",
+            "VK_ADD_ICD_FILENAMES",
             "VK_LOADER_DRIVERS_SELECT",
             "VK_LOADER_DRIVERS_DISABLE",
+            "MESA_VK_DEVICE_SELECT",
             "ZED_DEVICE_ID",
         ];
         if USER_VARS.iter().any(|k| std::env::var_os(k).is_some()) {
-            return;
+            return false;
         }
         if has_matching_hardware_gpu_and_icd() {
             // SAFETY: caller ensures single-threaded invocation before worker
@@ -40,7 +48,17 @@ impl BladeContext {
                 std::env::set_var("VK_LOADER_DRIVERS_DISABLE", "*lvp*");
             }
             DISABLED_LVP.store(true, Ordering::Release);
+            return true;
         }
+        false
+    }
+
+    /// mdview: register a callback to join any caller-owned startup threads
+    /// before `init_or_fallback` calls `remove_var` if hardware Vulkan fails.
+    /// Dropped without running when hardware Vulkan succeeds.
+    #[cfg(target_os = "linux")]
+    pub fn set_before_vulkan_fallback(wait: impl FnOnce() + Send + 'static) {
+        *BEFORE_FALLBACK.lock() = Some(Box::new(wait));
     }
 
     /// mdview: true while we have `VK_LOADER_DRIVERS_DISABLE=*lvp*` set in our
@@ -52,15 +70,24 @@ impl BladeContext {
     }
 
     /// mdview: if hardware Vulkan initialization failed after
-    /// `prefer_hardware_vulkan()`, clear our `VK_LOADER_DRIVERS_DISABLE` and
-    /// retry so systems without a working hardware Vulkan driver still fall
-    /// back to lavapipe. Called before `LinuxDispatcher` spawns worker threads.
+    /// `prefer_hardware_vulkan()`, join any caller startup threads via
+    /// `BEFORE_FALLBACK`, clear our `VK_LOADER_DRIVERS_DISABLE`, and retry so
+    /// systems without a working hardware Vulkan driver still fall back to
+    /// lavapipe without racing any other thread. Called before `LinuxDispatcher`
+    /// spawns worker threads.
     #[cfg(target_os = "linux")]
     pub(crate) fn init_or_fallback(first: anyhow::Result<Self>) -> anyhow::Result<Self> {
+        let before_fallback = BEFORE_FALLBACK.lock().take();
         if first.is_ok() {
             return first;
         }
         if DISABLED_LVP.swap(false, Ordering::AcqRel) {
+            if let Some(wait) = before_fallback {
+                wait();
+            }
+            // SAFETY: `gpu_init` has joined, `LinuxDispatcher` has not spawned
+            // its threads yet, and `before_fallback` joined any caller startup
+            // threads, so no other threads are reading the environment.
             unsafe {
                 std::env::remove_var("VK_LOADER_DRIVERS_DISABLE");
             }
@@ -155,9 +182,24 @@ fn icd_matches_vendor(icd_filename: &str, vendor: Option<&str>) -> bool {
         Some("0x10de") => {
             lower.contains("nvidia") || lower.contains("nouveau") || lower.contains("nvk")
         }
-        // Non-PCI GPUs (e.g. ARM SoCs: broadcom, panfrost, freedreno/turnip)
-        // don't expose a PCI vendor file; accept any non-software ICD.
-        None => true,
+        // Non-PCI GPUs (e.g. ARM/Apple SoCs) don't expose a PCI vendor file;
+        // match only known non-PCI SoC ICDs so virtual DRM nodes like `vgem` or
+        // `vkms` on x86_64 don't match PCI/VM ICDs.
+        None => [
+            "broadcom",
+            "v3dv",
+            "panfrost",
+            "freedreno",
+            "turnip",
+            "asahi",
+            "honeykrisp",
+            "imagination",
+            "powervr",
+            "lima",
+            "etnaviv",
+        ]
+        .iter()
+        .any(|soc| lower.contains(soc)),
         // Unknown or VM PCI vendors (virtio 0x1af4, qxl 0x1b36, bochs 0x1234,
         // vmware 0x15ad, virtualbox 0x80ee, etc.): keep lavapipe enabled.
         Some(_) => false,
@@ -262,8 +304,12 @@ mod tests {
         assert!(icd_matches_vendor("nouveau_icd.json", Some("0x10de")));
         // VM GPU with distro-installed Intel ICD must not disable lavapipe.
         assert!(!icd_matches_vendor("intel_icd.json", Some("0x1af4")));
-        // Non-PCI ARM/SoC GPU with a hardware ICD.
+        // Non-PCI ARM/SoC GPU with a SoC ICD matches, while virtual DRM nodes
+        // (e.g. vgem/vkms with no PCI vendor) must not match PCI/VM ICDs.
         assert!(icd_matches_vendor("broadcom_icd.json", None));
+        assert!(icd_matches_vendor("panfrost_icd.aarch64.json", None));
+        assert!(!icd_matches_vendor("intel_icd.x86_64.json", None));
+        assert!(!icd_matches_vendor("virtio_icd.x86_64.json", None));
         assert!(!icd_matches_vendor("lvp_icd.json", None));
     }
 }
