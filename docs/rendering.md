@@ -366,7 +366,9 @@ diagram families are enabled except the ELK layout engine.
   a background thread, the first time a diagram is drawn (~10–15 ms), with
   `sans-serif` mapped to the UI font. Missing characters (say `→` in Noto
   Sans) fall back to a proportional font (`fallback_font`), not to whatever
-  face comes first. A face of the label's style is preferred, and when only a
+  face comes first. Candidates are ranked by metadata lower bound first so only
+  the highest-priority faces are inspected until no remaining face can beat the
+  best match. A face of the label's style is preferred, and when only a
   mismatched-style face has the character (as with most symbol, emoji and CJK
   fonts), a gap-filling face that does not cover Latin letters is preferred
   ahead of full upright fonts so usvg keeps the italic base face for the rest

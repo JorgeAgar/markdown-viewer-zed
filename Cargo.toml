@@ -60,7 +60,8 @@ ratex-katex-fonts = "0.1.15"
 gpui = { version = "0.2.2", features = ["test-support"] }
 
 [profile.release]
-opt-level = 3
+# Optimize for size so `.text` is smaller on disk and fewer pages fault into RSS.
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 # Not "abort": graphics.rs catches panics from the math/diagram renderers.

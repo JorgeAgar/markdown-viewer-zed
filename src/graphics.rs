@@ -455,9 +455,11 @@ fn spawn(key: Key, rcx: &RenderCx, cx: &mut App) {
     let theme = rcx.theme;
     let font = rcx.ui_font.clone();
     let job = key.clone();
-    let task = cx
-        .background_executor()
-        .spawn(async move { guarded(|| render(&job, &theme, &font)) });
+    let task = cx.background_executor().spawn(async move {
+        let res = guarded(|| render(&job, &theme, &font));
+        crate::trim_heap();
+        res
+    });
     let viewer = rcx.viewer.clone();
     cx.spawn(async move |cx| {
         let result = task.await;
@@ -686,22 +688,46 @@ fn fallback_font(
         })
         .unwrap_or(false)
     };
-    db.faces()
+    type Rank = (bool, bool, u8, bool, bool, u16);
+
+    let mut candidates: Vec<(Rank, usvg::fontdb::ID)> = db
+        .faces()
         .filter(|f| !exclude.contains(&f.id))
-        .filter(|f| has_char(f.id, c))
-        .min_by_key(|f| {
+        .map(|f| {
             let family = f.families.first().map_or("", |f| f.0.as_str());
             let style = style_distance(f.style, base.style);
-            (
+            let lower_bound = (
                 f.monospaced || family.contains("Mono"),
-                style > 0 && has_char(f.id, 'a'),
+                false,
                 style,
                 !family.starts_with(&base_group),
                 !family.contains("Symbol"),
                 f.weight.0.abs_diff(base.weight.0),
-            )
+            );
+            (lower_bound, f.id)
         })
-        .map(|f| f.id)
+        .collect();
+    // Sort by metadata lower bound (preserving `db.faces()` order on ties) so
+    // we only read/mmap the highest-priority font files until no remaining
+    // face can beat the best match found so far.
+    candidates.sort_by_key(|(lb, _)| *lb);
+
+    let mut best: Option<(Rank, usvg::fontdb::ID)> = None;
+    for (lb, id) in candidates {
+        if let Some((best_key, _)) = best
+            && lb >= best_key
+        {
+            break;
+        }
+        if !has_char(id, c) {
+            continue;
+        }
+        let key = (lb.0, lb.2 > 0 && has_char(id, 'a'), lb.2, lb.3, lb.4, lb.5);
+        if best.is_none_or(|(best_key, _)| key < best_key) {
+            best = Some((key, id));
+        }
+    }
+    best.map(|(_, id)| id)
 }
 
 /// How far a fallback face's style is from the label's: 0 for the same

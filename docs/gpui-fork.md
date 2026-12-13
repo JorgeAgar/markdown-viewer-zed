@@ -3,7 +3,7 @@
 mdview uses its own copy of [GPUI](https://crates.io/crates/gpui) 0.2.2. The
 copy lives in `crates/gpui` and replaces the crates.io version through
 `[patch.crates-io]` in the root `Cargo.toml`. It's identical to upstream
-except for three startup fixes and eight small follow-up patches.
+except for three startup fixes and fourteen small follow-up patches.
 
 - Every change is marked in the code with a `// mdview:` comment.
 - `patches/gpui-0.2.2-startup.patch` holds the full diff against upstream.
@@ -47,6 +47,12 @@ flowchart TB
 | 9 | `App::remove_asset` drops a cached image without returning it, so its texture stays in the sprite atlas. | `App::take_asset` removes an asset and returns it if it had loaded (never starting a load), for `App::drop_image`. | `app.rs` |
 | 10 | Synchronous XCB calls (`.check()` / `.reply()`) drain incoming X11 events into `libxcb`'s userspace queue, so `epoll_wait` can sleep forever with `MapNotify` already buffered (issue #12). | `X11EventSource` flushes and polls XCB in `calloop::EventSource::before_sleep`, waking the loop immediately when queued events are waiting. | `platform/linux/x11/client.rs` |
 | 11 | The Linux XDG portal `WindowAppearance` handler holds the client `RefCell` borrow while running `set_appearance` callbacks, panicking with `RefCell already borrowed` if the callback re-enters the platform (e.g. `set_cursor_style` during synchronous draw under `test-support`). | Clone the window handles and drop the client borrow before calling `set_appearance` on both X11 and Wayland. | `platform/linux/x11/client.rs`, `platform/linux/wayland/client.rs` |
+| 12 | `CosmicTextSystem` eagerly loads every face of each requested family, and `cosmic-text`'s Unix fallback list misspells `"Noto Sans Symbols 2"` and omits `"Noto Sans Math"`, causing missing symbols (`✓`, `≤`) to mmap and parse dozens of unrelated system fonts permanently. | Match against `fontdb` metadata first and lazily load only the winning face; install a `LinuxFallback` wrapper adding `"Noto Sans Symbols 2"`, `"Noto Sans Math"`, and `"Liberation Sans"`. | `platform/linux/text_system.rs`, `Cargo.toml` |
+| 13 | `ELEMENT_ARENA` pre-allocates 1 MiB and keeps overflow chunks forever after peak frames. | Start with 64 KiB chunks and truncate back to one chunk on `Arena::clear()`. | `window.rs`, `arena.rs` |
+| 14 | `LinuxDispatcher` spawns one worker thread per logical CPU, adding unused stacks and glibc arenas on high-core machines. | Cap background workers at 4 threads. | `platform/linux/dispatcher.rs` |
+| 15 | `BladeRenderer` eagerly allocates full-size path intermediate and MSAA textures even when no vector paths are drawn. | Allocate path intermediate textures lazily on first `draw_paths_to_intermediate` call. | `platform/blade/blade_renderer.rs` |
+| 16 | On Linux, the Vulkan loader eagerly `dlopen`s Mesa's lavapipe ICD (`libvulkan_lvp.so` + `libLLVM.so`, ~19 MiB RSS) even when a hardware GPU is selected. | Expose `prefer_hardware_vulkan()` to set `VK_LOADER_DRIVERS_DISABLE=*lvp*` when an accessible hardware render node matches a vendor Vulkan ICD (respecting user `VK_*` / `MESA_VK_DEVICE_SELECT` vars) and `set_before_vulkan_fallback()` so callers can join early threads before fallback removes the env var, deferring `LinuxDispatcher` thread creation until after `BladeContext::init_or_fallback` and stripping the env var from spawned child commands. | `platform/blade/blade_context.rs`, `platform.rs`, `platform/linux/platform.rs`, `platform/linux/wayland/client.rs`, `platform/linux/x11/client.rs` |
+| 17 | `image`'s default `avif` feature pulls in the `ravif`/`rav1e` AV1 encoder even though GPUI only decodes images. | Disable `image`'s `avif` feature while keeping all decoding formats enabled. | `Cargo.toml` |
 
 The X11 backend has been tested through XWayland under niri; native Xorg
 has not been tested.

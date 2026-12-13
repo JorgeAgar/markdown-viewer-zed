@@ -1342,21 +1342,34 @@ impl Viewer {
     }
 }
 
+/// Whether `MDVIEW_TRACE_STARTUP`'s value asks mdview to exit after printing
+/// the first-frame timing.
+fn trace_startup_quits(mode: &std::ffi::OsStr) -> bool {
+    mode == "quit"
+}
+
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_appearance(window.appearance());
 
         if !self.traced_startup {
             self.traced_startup = true;
-            if std::env::var_os("MDVIEW_TRACE_STARTUP").is_some() {
-                let start = *crate::START.get().unwrap();
-                window.on_next_frame(move |_, cx| {
-                    eprintln!("first frame: {:?}", start.elapsed());
-                    if std::env::var_os("MDVIEW_TRACE_STARTUP").is_some_and(|v| v == "quit") {
-                        cx.quit();
+            let trace = std::env::var_os("MDVIEW_TRACE_STARTUP");
+            window.on_next_frame(move |_, cx| {
+                if let Some(mode) = trace {
+                    if let Some(start) = crate::START.get() {
+                        eprintln!("first frame: {:?}", start.elapsed());
                     }
-                });
-            }
+                    if trace_startup_quits(&mode) {
+                        cx.quit();
+                        return;
+                    }
+                }
+                // Release temporary startup allocations (Vulkan shader
+                // compilation, font scan, initial parse) back to the OS once
+                // the first frame has been submitted.
+                crate::trim_heap();
+            });
         }
 
         let title: SharedString = match self.tabs.active() {
@@ -1966,5 +1979,12 @@ mod tests {
         let empty = Tab::new(PathBuf::from("/x/e.md"), Ok((markdown::parse(""), None)));
         assert_eq!(empty.list.item_count(), 0);
         assert!(!empty.unmeasured());
+    }
+
+    #[test]
+    fn trace_startup_quits_only_for_quit() {
+        assert!(trace_startup_quits(std::ffi::OsStr::new("quit")));
+        assert!(!trace_startup_quits(std::ffi::OsStr::new("1")));
+        assert!(!trace_startup_quits(std::ffi::OsStr::new("")));
     }
 }
