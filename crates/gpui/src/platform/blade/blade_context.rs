@@ -218,7 +218,7 @@ fn has_matching_hardware_gpu_and_icd() -> bool {
         "/usr/local/share/vulkan/icd.d".into(),
     ];
     if let Some(xdg) = std::env::var_os("XDG_DATA_DIRS") {
-        for d in std::env::split_paths(&xdg) {
+        for d in std::env::split_paths(&xdg).filter(|p| p.is_absolute()) {
             dirs.push(d.join("vulkan/icd.d"));
         }
     }

@@ -693,10 +693,6 @@ pub(super) fn reveal_path_internal(
                 for mut command in open::commands(target) {
                     use std::os::unix::process::CommandExt as _;
                     use std::process::Stdio;
-                    command
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null());
                     #[cfg(target_os = "linux")]
                     if crate::platform::blade::BladeContext::disabled_lvp() {
                         command.env_remove("VK_LOADER_DRIVERS_DISABLE");
@@ -709,7 +705,15 @@ pub(super) fn reveal_path_internal(
                             Ok(())
                         });
                     }
-                    let Ok(mut child) = smol::process::Command::from(command).spawn() else {
+                    // Apply `Stdio::null()` on the `smol::process::Command` rather
+                    // than `std::process::Command`: `From<std::process::Command>`
+                    // resets `async-process`'s stdio flags and `spawn()` would
+                    // otherwise overwrite them with `Stdio::inherit()`.
+                    let mut cmd = smol::process::Command::from(command);
+                    cmd.stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null());
+                    let Ok(mut child) = cmd.spawn() else {
                         continue;
                     };
                     let deadline = std::time::Instant::now() + Duration::from_millis(250);
@@ -727,6 +731,7 @@ pub(super) fn reveal_path_internal(
                         return;
                     }
                 }
+                log::error!("Failed to reveal path {}", target.display());
             }
         })
         .detach();

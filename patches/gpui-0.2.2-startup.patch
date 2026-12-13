@@ -452,7 +452,7 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
 +        "/usr/local/share/vulkan/icd.d".into(),
 +    ];
 +    if let Some(xdg) = std::env::var_os("XDG_DATA_DIRS") {
-+        for d in std::env::split_paths(&xdg) {
++        for d in std::env::split_paths(&xdg).filter(|p| p.is_absolute()) {
 +            dirs.push(d.join("vulkan/icd.d"));
 +        }
 +    }
@@ -1138,7 +1138,7 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
                      if let Some(token) = activation_token.as_ref() {
                          command.env("XDG_ACTIVATION_TOKEN", token);
                      }
-@@ -647,10 +682,50 @@
+@@ -647,11 +682,56 @@
                      Ok(_) => return,
                      Err(e) => log::error!("Failed to open with dbus: {}", e),
                  }
@@ -1156,10 +1156,6 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
 +                for mut command in open::commands(target) {
 +                    use std::os::unix::process::CommandExt as _;
 +                    use std::process::Stdio;
-+                    command
-+                        .stdin(Stdio::null())
-+                        .stdout(Stdio::null())
-+                        .stderr(Stdio::null());
 +                    #[cfg(target_os = "linux")]
 +                    if crate::platform::blade::BladeContext::disabled_lvp() {
 +                        command.env_remove("VK_LOADER_DRIVERS_DISABLE");
@@ -1172,7 +1168,15 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
 +                            Ok(())
 +                        });
 +                    }
-+                    let Ok(mut child) = smol::process::Command::from(command).spawn() else {
++                    // Apply `Stdio::null()` on the `smol::process::Command` rather
++                    // than `std::process::Command`: `From<std::process::Command>`
++                    // resets `async-process`'s stdio flags and `spawn()` would
++                    // otherwise overwrite them with `Stdio::inherit()`.
++                    let mut cmd = smol::process::Command::from(command);
++                    cmd.stdin(Stdio::null())
++                        .stdout(Stdio::null())
++                        .stderr(Stdio::null());
++                    let Ok(mut child) = cmd.spawn() else {
 +                        continue;
 +                    };
 +                    let deadline = std::time::Instant::now() + Duration::from_millis(250);
@@ -1190,8 +1194,10 @@ diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platf
 +                        return;
 +                    }
                  }
++                log::error!("Failed to reveal path {}", target.display());
              }
          })
+         .detach();
 diff -ru -x Cargo.lock -x .cargo_vcs_info.json -x MDVIEW.md gpui-0.2.2/src/platform/linux/text_system.rs gpui-0.2.2-mdview/src/platform/linux/text_system.rs
 --- gpui-0.2.2/src/platform/linux/text_system.rs
 +++ gpui-0.2.2-mdview/src/platform/linux/text_system.rs
